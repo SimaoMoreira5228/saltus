@@ -3,6 +3,8 @@ const std = @import("std");
 const Channel = @import("transfer/channel.zig").Channel;
 const chunks = @import("transfer/chunks.zig");
 const code_prompt = @import("code_prompt.zig");
+const Console = @import("console.zig").Console;
+const nearby = @import("nearby.zig");
 const qr_code = @import("qr_code.zig");
 const Meter = @import("transfer/meter.zig").Meter;
 const receiving = @import("transfer/receive.zig");
@@ -18,9 +20,13 @@ const usage =
     \\usage:
     \\  saltus send <files or folders>
     \\  saltus send --text <message>
+    \\  saltus send --to <name|ip[:port]> <files or folders | --text message>
     \\  saltus receive [code]
+    \\  saltus receive --nearby
+    \\  saltus nearby
     \\
     \\options:
+    \\  --name <name>           how nearby devices see this one (default: host name)
     \\  -o, --output <dir>      where received files go (default: current directory)
     \\  -y, --yes               accept the offer without asking
     \\  --verify                compare a verifier with the other side before going on
@@ -31,12 +37,15 @@ const usage =
     \\
 ;
 
-const Command = enum { send, receive };
+const Command = enum { send, receive, nearby };
 
 const Options = struct {
     command: Command,
     operands: []const []const u8 = &.{},
     text: ?[]const u8 = null,
+    to: ?[]const u8 = null,
+    name: ?[]const u8 = null,
+    nearby: bool = false,
     output: []const u8 = ".",
     yes: bool = false,
     replace: bool = false,
@@ -67,6 +76,12 @@ const Options = struct {
                 options.relay = null;
             } else if (is(arg, "-o") or is(arg, "--output")) {
                 options.output = try value(args, &i);
+            } else if (is(arg, "--to")) {
+                options.to = try value(args, &i);
+            } else if (is(arg, "--name")) {
+                options.name = try value(args, &i);
+            } else if (is(arg, "--nearby")) {
+                options.nearby = true;
             } else if (is(arg, "--text")) {
                 options.text = try value(args, &i);
             } else if (is(arg, "--mailbox")) {
@@ -89,6 +104,15 @@ const Options = struct {
         if (options.command == .receive and (has_text or options.operands.len > 1)) {
             return error.Usage;
         }
+        if (options.command == .nearby and (has_text or has_path)) {
+            return error.Usage;
+        }
+        if (options.to != null and options.command != .send) {
+            return error.Usage;
+        }
+        if (options.nearby and (options.command != .receive or has_path)) {
+            return error.Usage;
+        }
 
         return options;
     }
@@ -103,25 +127,6 @@ const Options = struct {
             return error.Usage;
         }
         return args[i.*];
-    }
-};
-
-const Console = struct {
-    io: Io,
-    input: *Io.Reader,
-    output: *Io.Writer,
-
-    fn say(console: Console, comptime format: []const u8, args: anytype) !void {
-        try console.output.print(format ++ "\n", args);
-        try console.output.flush();
-    }
-
-    fn ask(console: Console, question: []const u8) ![]const u8 {
-        try console.output.writeAll(question);
-        try console.output.flush();
-
-        const line = try console.input.takeDelimiter('\n') orelse return error.NoInput;
-        return std.mem.trim(u8, line, " \t\r");
     }
 };
 
@@ -147,8 +152,28 @@ pub fn main(init: std.process.Init) !u8 {
     };
 
     const result = switch (options.command) {
-        .send => send(console, arena, options, temporaryDirectory(init.environ_map)),
-        .receive => receive(console, arena, options, init.environ_map),
+        .send => if (options.to) |target|
+            nearby.send(console, arena, .{
+                .name = options.name,
+                .environment = init.environ_map,
+            }, target, content(options))
+        else
+            send(console, arena, options, temporaryDirectory(init.environ_map)),
+        .receive => if (options.nearby)
+            nearby.receive(console, arena, .{
+                .name = options.name,
+                .environment = init.environ_map,
+            }, .{
+                .directory = options.output,
+                .replace = options.replace,
+                .yes = options.yes,
+            })
+        else
+            receive(console, arena, options, init.environ_map),
+        .nearby => nearby.list(console, arena, .{
+            .name = options.name,
+            .environment = init.environ_map,
+        }),
     };
     result catch |err| {
         std.log.err("{s}", .{describe(err)});
@@ -156,6 +181,13 @@ pub fn main(init: std.process.Init) !u8 {
     };
 
     return 0;
+}
+
+fn content(options: Options) nearby.Content {
+    if (options.text) |text| {
+        return .{ .text = text };
+    }
+    return .{ .paths = options.operands };
 }
 
 fn send(
@@ -246,7 +278,7 @@ fn receive(
         },
     }
 
-    if (!try confirmed(console, options)) {
+    if (!try console.confirmed(options.yes)) {
         try receiving.Incoming.reject(&session);
         return error.Rejected;
     }
@@ -292,14 +324,6 @@ fn compareVerifiers(console: Console, session: *sessions.Session) !void {
     return error.VerifierMismatch;
 }
 
-fn confirmed(console: Console, options: Options) !bool {
-    if (options.yes) {
-        return true;
-    }
-
-    return std.ascii.eqlIgnoreCase(try console.ask("accept? [y/N] "), "y");
-}
-
 fn stateDirectory(
     arena: std.mem.Allocator,
     environment: *const std.process.Environ.Map,
@@ -331,6 +355,12 @@ fn describe(err: anyerror) []const u8 {
         error.UnsupportedSource => "only files and folders can be sent",
         error.DuplicateName => "two of the paths have the same name",
         error.TooManyPaths => "too many paths; put them in a folder and send that",
+        error.DeviceNotFound => "no nearby device has that name; try saltus nearby",
+        error.FingerprintMismatch => "the device did not present the certificate it announced",
+        error.MulticastUnavailable => "this network does not allow discovery; use --to <ip>",
+        error.PinRequired => "the other side asks for a PIN, which saltus cannot send yet",
+        error.PeerBusy => "the other side is busy with another transfer",
+        error.PeerCanceled => "the other side canceled the transfer",
         error.OfferMismatch => "the sender's files do not match what was offered",
         error.BaleFailed, error.PeerFailed, error.MailboxRefused => "transfer failed",
         else => @errorName(err),
@@ -338,6 +368,7 @@ fn describe(err: anyerror) []const u8 {
 }
 
 test {
+    _ = nearby;
     _ = receiving;
     _ = sending;
     _ = chunks;

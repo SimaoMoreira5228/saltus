@@ -17,6 +17,8 @@ pub fn build(b: *std.Build) void {
     module.addImport("bale", bale.module("bale"));
     module.addImport("sodium", bale.module("sodium"));
     addQrCode(b, module, target, optimize);
+    addMbedtls(b, module, target, optimize);
+    addMulticast(b, module, target);
 
     const executable = b.addExecutable(.{ .name = "saltus", .root_module = module });
     b.installArtifact(executable);
@@ -43,4 +45,36 @@ fn addQrCode(
     });
     module.addImport("qrcodegen", declarations.createModule());
     module.addCSourceFile(.{ .file = sources.path("c/qrcodegen.c") });
+}
+
+fn addMbedtls(
+    b: *std.Build,
+    module: *std.Build.Module,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.Optimize,
+) void {
+    const library = b.dependency("mbedtls", .{
+        .target = target,
+        .optimize = .fast,
+    }).artifact("mbedtls");
+    const declarations = b.addTranslateC(.{
+        .root_source_file = b.path("src/localsend/mbedtls.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    declarations.addIncludePath(library.getEmittedIncludeTree());
+    module.addImport("mbedtls", declarations.createModule());
+    module.linkLibrary(library);
+}
+
+fn addMulticast(
+    b: *std.Build,
+    module: *std.Build.Module,
+    target: std.Build.ResolvedTarget,
+) void {
+    module.addCSourceFile(.{ .file = b.path("src/localsend/multicast.c") });
+
+    if (target.result.os.tag == .windows) {
+        module.linkSystemLibrary("ws2_32", .{});
+    }
 }

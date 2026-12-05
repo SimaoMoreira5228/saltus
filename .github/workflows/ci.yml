@@ -24,7 +24,7 @@ jobs:
 
       - uses: seanmiddleditch/gha-setup-ninja@v6
 
-      - run: zig fmt --check build.zig src
+      - run: zig fmt --check build.zig src packages/mbedtls/build.zig
 
       - run: zig build test --summary all
 
@@ -50,6 +50,8 @@ jobs:
       - run: zig build
 
       - run: python tests/interop.py
+
+      - run: python tests/localsend.py
 
   cross:
     strategy:

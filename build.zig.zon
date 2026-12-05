@@ -12,11 +12,15 @@
             .url = "https://github.com/nayuki/QR-Code-generator/archive/refs/tags/v1.8.0.tar.gz",
             .hash = "N-V-__8AAAUNCgASJ_dmT6fMkp5FaScvuePW99OrKCHaieoN",
         },
+        .mbedtls = .{
+            .path = "packages/mbedtls",
+        },
     },
     .paths = .{
         "build.zig",
         "build.zig.zon",
         "LICENSE",
         "src",
+        "packages",
     },
 }

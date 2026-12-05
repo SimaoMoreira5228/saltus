@@ -1,0 +1,306 @@
+const std = @import("std");
+
+const interfaces = @import("../wormhole/interfaces.zig");
+const protocol = @import("protocol.zig");
+const server_module = @import("server.zig");
+const tls = @import("tls.zig");
+
+const Io = std.Io;
+const IpAddress = Io.net.IpAddress;
+
+extern fn saltus_multicast_open(
+    group: *const [4]u8,
+    port: u16,
+    interface_list: [*]const [4]u8,
+    count: usize,
+) isize;
+extern fn saltus_multicast_send(
+    handle: isize,
+    group: *const [4]u8,
+    port: u16,
+    interface_address: *const [4]u8,
+    data: [*]const u8,
+    length: usize,
+) c_int;
+extern fn saltus_multicast_receive(
+    handle: isize,
+    buffer: [*]u8,
+    capacity: usize,
+    sender: *[4]u8,
+    timeout_ms: c_int,
+) c_int;
+extern fn saltus_multicast_close(handle: isize) void;
+
+const poll_milliseconds = 100;
+const announce_interval: Io.Duration = .fromMilliseconds(700);
+
+pub const Found = struct {
+    alias: []const u8,
+    model: []const u8,
+    address: IpAddress,
+    fingerprint: tls.Fingerprint,
+};
+
+const Multicast = struct {
+    handle: isize,
+    buffer: [interfaces.max_addresses][4]u8,
+    count: usize,
+
+    fn open() !Multicast {
+        var multicast: Multicast = .{
+            .handle = undefined,
+            .buffer = undefined,
+            .count = 0,
+        };
+
+        var addresses: [interfaces.max_addresses]interfaces.Address = undefined;
+        for (interfaces.collect(&addresses)) |address| {
+            if (address == .ip4) {
+                multicast.buffer[multicast.count] = address.ip4;
+                multicast.count += 1;
+            }
+        }
+        if (multicast.count == 0) {
+            multicast.buffer[0] = .{ 127, 0, 0, 1 };
+            multicast.count = 1;
+        }
+
+        multicast.handle = saltus_multicast_open(
+            &protocol.multicast_group,
+            protocol.port,
+            &multicast.buffer,
+            multicast.count,
+        );
+        if (multicast.handle < 0) {
+            return error.MulticastUnavailable;
+        }
+        return multicast;
+    }
+
+    fn close(multicast: *Multicast) void {
+        saltus_multicast_close(multicast.handle);
+    }
+
+    fn send(multicast: *const Multicast, message: []const u8) void {
+        for (multicast.buffer[0..multicast.count]) |*address| {
+            const status = saltus_multicast_send(
+                multicast.handle,
+                &protocol.multicast_group,
+                protocol.port,
+                address,
+                message.ptr,
+                message.len,
+            );
+            if (status != 0) {
+                std.log.debug("could not announce on one interface", .{});
+            }
+        }
+    }
+};
+
+// NOTE: `devices` is only appended to under `mutex`, by the multicast and the register paths.
+const Collector = struct {
+    io: Io,
+    arena: std.mem.Allocator,
+    own_fingerprint: *const tls.Fingerprint,
+    own_reply: []const u8,
+    mutex: Io.Mutex = .init,
+    devices: std.ArrayList(Found) = .empty,
+
+    fn add(collector: *Collector, device: protocol.Device, from: IpAddress) !void {
+        const https = std.mem.eql(u8, device.protocol orelse "https", "https");
+        if (!https or device.fingerprint.len != @sizeOf(tls.Fingerprint)) {
+            return;
+        }
+        if (std.ascii.eqlIgnoreCase(device.fingerprint, collector.own_fingerprint)) {
+            return;
+        }
+
+        try collector.mutex.lock(collector.io);
+        defer collector.mutex.unlock(collector.io);
+
+        for (collector.devices.items) |known| {
+            if (std.ascii.eqlIgnoreCase(&known.fingerprint, device.fingerprint)) {
+                return;
+            }
+        }
+
+        var address = from;
+        address.setPort(device.port orelse protocol.port);
+        try collector.devices.append(collector.arena, .{
+            .alias = try collector.arena.dupe(u8, device.alias),
+            .model = try collector.arena.dupe(u8, device.deviceModel orelse ""),
+            .address = address,
+            .fingerprint = device.fingerprint[0..@sizeOf(tls.Fingerprint)].*,
+        });
+    }
+
+    pub fn handle(collector: *Collector, exchange: *server_module.Exchange) !void {
+        const target = exchange.request.head.target;
+        if (!std.mem.startsWith(u8, target, protocol.register_route)) {
+            return exchange.reply(.not_found, "{}");
+        }
+
+        var buffer: [4096]u8 = undefined;
+        const body = exchange.request.readerExpectContinue(&buffer) catch return;
+        const json = body.allocRemaining(collector.arena, .limited(16 * 1024)) catch return;
+        const device = protocol.parse(protocol.Device, collector.arena, json) catch {
+            return exchange.reply(.bad_request, "{}");
+        };
+
+        try collector.add(device, exchange.address);
+        try exchange.reply(.ok, collector.own_reply);
+    }
+
+    fn found(collector: *Collector, alias: []const u8) !?Found {
+        try collector.mutex.lock(collector.io);
+        defer collector.mutex.unlock(collector.io);
+
+        for (collector.devices.items) |device| {
+            if (std.ascii.eqlIgnoreCase(device.alias, alias)) {
+                return device;
+            }
+        }
+        return null;
+    }
+};
+
+pub const Options = struct {
+    alias: []const u8,
+    wanted: ?[]const u8 = null,
+    duration: Io.Duration,
+};
+
+// NOTE: LocalSend answers an announcement by registering over HTTPS, so a server has to run.
+pub fn search(
+    io: Io,
+    arena: std.mem.Allocator,
+    identity: *tls.Identity,
+    options: Options,
+) ![]const Found {
+    var server: server_module.Server = try .listen(io, arena, identity, 0);
+    defer server.deinit();
+
+    var device: protocol.Device = .ours(options.alias, &identity.fingerprint, server.port());
+    var collector: Collector = .{
+        .io = io,
+        .arena = arena,
+        .own_fingerprint = &identity.fingerprint,
+        .own_reply = try protocol.stringify(arena, device),
+    };
+    device.announce = true;
+    const announcement = try protocol.stringify(arena, device);
+
+    var multicast: Multicast = try .open();
+    defer multicast.close();
+
+    var serving = try io.concurrent(serveForever, .{ &server, &collector });
+    defer _ = serving.cancel(io) catch {};
+
+    const started: Io.Timestamp = .now(io, .awake);
+    var announced: ?Io.Timestamp = null;
+    while (started.untilNow(io, .awake).nanoseconds < options.duration.nanoseconds) {
+        const quiet = if (announced) |last|
+            last.untilNow(io, .awake).nanoseconds >= announce_interval.nanoseconds
+        else
+            true;
+        if (quiet) {
+            multicast.send(announcement);
+            announced = .now(io, .awake);
+        }
+
+        try receiveOne(&multicast, &collector);
+        if (options.wanted) |alias| {
+            if (try collector.found(alias) != null) {
+                break;
+            }
+        }
+    }
+
+    try collector.mutex.lock(io);
+    defer collector.mutex.unlock(io);
+    return collector.devices.items;
+}
+
+fn serveForever(server: *server_module.Server, collector: *Collector) !void {
+    while (true) {
+        server.serve(collector) catch |err| {
+            if (err == error.Canceled) {
+                return error.Canceled;
+            }
+            std.log.debug("discovery: {t}", .{err});
+        };
+    }
+}
+
+fn receiveOne(multicast: *const Multicast, collector: *Collector) !void {
+    try collector.io.checkCancel();
+
+    var buffer: [4096]u8 = undefined;
+    var sender: [4]u8 = undefined;
+    const length = saltus_multicast_receive(
+        multicast.handle,
+        &buffer,
+        buffer.len,
+        &sender,
+        poll_milliseconds,
+    );
+    if (length <= 0) {
+        return;
+    }
+
+    const json = buffer[0..@intCast(length)];
+    const device = protocol.parse(protocol.Device, collector.arena, json) catch return;
+    try collector.add(device, .{ .ip4 = .{ .bytes = sender, .port = 0 } });
+}
+
+// NOTE: runs until canceled, answering announcements so that senders list this receiver.
+pub fn advertise(
+    io: Io,
+    identity: *tls.Identity,
+    alias: []const u8,
+    listening_port: u16,
+) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var device: protocol.Device = .ours(alias, &identity.fingerprint, listening_port);
+    device.announce = false;
+    const answer = try protocol.stringify(arena, device);
+    device.announce = true;
+    const announcement = try protocol.stringify(arena, device);
+
+    var multicast: Multicast = try .open();
+    defer multicast.close();
+    multicast.send(announcement);
+
+    while (true) {
+        try io.checkCancel();
+
+        var buffer: [4096]u8 = undefined;
+        var sender: [4]u8 = undefined;
+        const length = saltus_multicast_receive(
+            multicast.handle,
+            &buffer,
+            buffer.len,
+            &sender,
+            poll_milliseconds,
+        );
+        if (length <= 0) {
+            continue;
+        }
+
+        var scratch: [8 * 1024]u8 = undefined;
+        var fixed: std.heap.FixedBufferAllocator = .init(&scratch);
+        const heard = protocol.parse(
+            protocol.Device,
+            fixed.allocator(),
+            buffer[0..@intCast(length)],
+        ) catch continue;
+        const own = std.ascii.eqlIgnoreCase(heard.fingerprint, &identity.fingerprint);
+        if (!own and heard.announce == true) {
+            multicast.send(answer);
+        }
+    }
+}
