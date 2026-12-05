@@ -159,6 +159,46 @@ def decline_before_connecting(clients, root):
     assert not (root / "declined").exists()
 
 
+def compare_verifiers(clients, root):
+    output = root / "verified"
+    output.mkdir()
+    for receiver, answer in (("wormhole", "y"), ("saltus", "y"), ("saltus", "n")):
+        sending = subprocess.Popen(
+            [*clients.send("saltus", None, "checked", text=True), "--verify"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            code = sending.stdout.readline().removeprefix("code: ").strip()
+            sending.stdin.write(f"{answer}\n")
+            sending.stdin.flush()
+            received = subprocess.run(
+                [*clients.receive(receiver, code, output), "--verify"],
+                cwd=output,
+                input="y\n",
+                capture_output=True,
+                text=True,
+                timeout=TIMEOUT,
+            )
+            sent_out, sent_err = sending.communicate(timeout=TIMEOUT)
+        finally:
+            sending.kill()
+
+        transcript = sent_out + sent_err + received.stdout + received.stderr
+        expected = answer == "n"
+        assert bool(sending.returncode) == expected, transcript
+        assert bool(received.returncode) == expected, transcript
+        assert ("checked" in received.stdout) != expected, transcript
+        if receiver == "wormhole":
+            hexadecimal = sent_out.split("for stock wormhole: ")[1].split()[0]
+            assert hexadecimal in received.stdout + received.stderr, transcript
+        else:
+            words = sent_out.split("verifier: ")[1].splitlines()[0]
+            assert words in received.stdout, transcript
+
+
 def reject_wrong_code(clients, receiver, output):
     sending = subprocess.Popen(
         clients.send("saltus", None, "secret", text=True),
@@ -232,6 +272,9 @@ def run_cases(clients, root):
 
     decline_before_connecting(clients, root)
     print("ok  saltus -> saltus: declining connects nothing")
+
+    compare_verifiers(clients, root)
+    print("ok  verifiers match and can stop a transfer")
 
     for receiver in ("saltus", "wormhole"):
         reject_wrong_code(clients, receiver, root)

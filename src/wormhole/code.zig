@@ -4,6 +4,9 @@ const words = @import("words.zig");
 
 pub const default_word_count = 2;
 
+// SECURITY: long enough that nobody in the middle can grind a matching one while both sides wait.
+const verifier_word_count = 6;
+
 pub fn generate(
     io: std.Io,
     arena: std.mem.Allocator,
@@ -22,6 +25,16 @@ pub fn generate(
     }
 
     return code.items;
+}
+
+pub fn verifierWords(writer: *std.Io.Writer, verifier: [32]u8) std.Io.Writer.Error!void {
+    for (verifier[0..verifier_word_count], 0..) |byte, i| {
+        const list = if (i % 2 == 0) &words.odd else &words.even;
+        if (i != 0) {
+            try writer.writeByte('-');
+        }
+        try writer.writeAll(list[byte]);
+    }
 }
 
 pub fn nameplate(code: []const u8) error{InvalidCode}![]const u8 {

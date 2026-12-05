@@ -23,6 +23,7 @@ const usage =
     \\options:
     \\  -o, --output <dir>      where received files go (default: current directory)
     \\  -y, --yes               accept the offer without asking
+    \\  --verify                compare a verifier with the other side before going on
     \\  --replace               overwrite files that differ from the received ones
     \\  --mailbox <ws url>      mailbox server
     \\  --transit <host:port>   transit relay
@@ -39,6 +40,7 @@ const Options = struct {
     output: []const u8 = ".",
     yes: bool = false,
     replace: bool = false,
+    verify: bool = false,
     mailbox: []const u8 = sessions.public_mailbox,
     relay: ?[]const u8 = transit.public_relay,
 
@@ -56,6 +58,8 @@ const Options = struct {
             const arg: []const u8 = args[i];
             if (is(arg, "-y") or is(arg, "--yes")) {
                 options.yes = true;
+            } else if (is(arg, "--verify")) {
+                options.verify = true;
             } else if (is(arg, "--replace")) {
                 options.replace = true;
             } else if (is(arg, "--no-relay")) {
@@ -174,6 +178,9 @@ fn send(
     try console.say("code: {s}", .{session.code});
     try console.say("on the other side: saltus receive {s}", .{session.code});
     try session.establish();
+    if (options.verify) {
+        try compareVerifiers(console, &session);
+    }
 
     var meter: Meter = try .init(io);
     const sending_options: sending.Options = .{
@@ -202,6 +209,9 @@ fn receive(
     try session.join(io, arena, options.mailbox, code);
     defer session.close();
     try session.establish();
+    if (options.verify) {
+        try compareVerifiers(console, &session);
+    }
 
     const incoming: receiving.Incoming = try .wait(&session);
     switch (incoming.kind) {
@@ -264,6 +274,21 @@ fn receive(
     });
 }
 
+// SECURITY: `--yes` does not answer this, as only a person can compare the two screens.
+fn compareVerifiers(console: Console, session: *sessions.Session) !void {
+    const verifier = session.verifier();
+    try console.output.writeAll("verifier: ");
+    try codes.verifierWords(console.output, verifier);
+    try console.say("\nfor stock wormhole: {x}", .{&verifier});
+
+    if (std.ascii.eqlIgnoreCase(try console.ask("same on the other side? [y/N] "), "y")) {
+        return;
+    }
+
+    try session.send(.{ .@"error" = "verifier mismatch" });
+    return error.VerifierMismatch;
+}
+
 fn confirmed(console: Console, options: Options) !bool {
     if (options.yes) {
         return true;
@@ -297,6 +322,7 @@ fn describe(err: anyerror) []const u8 {
         error.PeerUnreachable => "could not connect to the other side",
         error.Rejected => "transfer rejected",
         error.Interrupted => "interrupted",
+        error.VerifierMismatch => "the verifiers were not confirmed",
         error.EndOfStream, error.ReadFailed, error.WriteFailed => "the connection was lost",
         error.NoStateDirectory => "set HOME or XDG_STATE_HOME so transfers can resume",
         error.UnsupportedSource => "only files and folders can be sent",

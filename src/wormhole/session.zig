@@ -175,6 +175,10 @@ pub const Session = struct {
         return message;
     }
 
+    pub fn verifier(session: *const Session) keys.Key {
+        return keys.derive(session.key, "wormhole:verifier");
+    }
+
     pub fn transitKey(session: *const Session) keys.Key {
         return keys.derive(session.key, app_id ++ "/transit-key");
     }
