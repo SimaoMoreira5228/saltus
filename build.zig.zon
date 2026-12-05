@@ -5,8 +5,8 @@
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .bale = .{
-            .url = "git+https://github.com/SimaoMoreira5228/bale.git#ac692c89810e0347266177703637cab9c694fd65",
-            .hash = "bale-0.1.0-D1mMJT-6HwCXVnvugO6xt62KS2qYw6eFlc8B1Q5C2V_E",
+            .url = "git+https://github.com/SimaoMoreira5228/bale.git#809e4552a751c5de8632ffd9e4d5ecb13e4835ad",
+            .hash = "bale-0.1.0-D1mMJbPEHwANnpNi2TYtNLM90JyTuaYMLCn8AjDmM4cH",
         },
     },
     .paths = .{

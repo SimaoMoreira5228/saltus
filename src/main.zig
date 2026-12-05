@@ -5,6 +5,7 @@ const chunks = @import("transfer/chunks.zig");
 const receiving = @import("transfer/receive.zig");
 const sending = @import("transfer/send.zig");
 const codes = @import("wormhole/code.zig");
+const keys = @import("wormhole/keys.zig");
 const sessions = @import("wormhole/session.zig");
 const transit = @import("wormhole/transit.zig");
 
@@ -118,6 +119,7 @@ const Console = struct {
 pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
     const arena = init.arena.allocator();
+    try keys.initialize();
 
     var input_buffer: [1024]u8 = undefined;
     var output_buffer: [1024]u8 = undefined;
@@ -320,7 +322,7 @@ test {
     _ = sessions;
     _ = transit;
     _ = @import("transfer/message.zig");
-    _ = @import("wormhole/keys.zig");
+    _ = keys;
     _ = @import("wormhole/records.zig");
     _ = @import("wormhole/spake2.zig");
     _ = @import("wormhole/websocket.zig");

@@ -4,13 +4,18 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    const bale = b.dependency("bale", .{ .target = target, .optimize = optimize });
+    const bale = b.dependency("bale", .{
+        .target = target,
+        .optimize = optimize,
+        .sodium = true,
+    });
     const module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
     });
     module.addImport("bale", bale.module("bale"));
+    module.addImport("sodium", bale.module("sodium"));
 
     const executable = b.addExecutable(.{ .name = "saltus", .root_module = module });
     b.installArtifact(executable);

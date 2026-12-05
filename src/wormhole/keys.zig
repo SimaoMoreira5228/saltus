@@ -1,14 +1,22 @@
 const std = @import("std");
 
+const sodium = @import("sodium");
+
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const HkdfSha256 = std.crypto.kdf.hkdf.HkdfSha256;
-const SecretBox = std.crypto.nacl.SecretBox;
 
 pub const Key = [32]u8;
 
-pub const nonce_length = SecretBox.nonce_length;
-pub const tag_length = SecretBox.tag_length;
+pub const nonce_length = sodium.crypto_secretbox_NONCEBYTES;
+pub const tag_length = sodium.crypto_secretbox_MACBYTES;
 pub const Nonce = [nonce_length]u8;
+
+// NOTE: libsodium only picks its SIMD back ends once this has run.
+pub fn initialize() error{CryptoUnavailable}!void {
+    if (sodium.sodium_init() < 0) {
+        return error.CryptoUnavailable;
+    }
+}
 
 pub fn derive(source: Key, purpose: []const u8) Key {
     const prk = HkdfSha256.extract("", &source);
@@ -29,7 +37,16 @@ pub fn phaseKey(shared: Key, side: []const u8, phase: []const u8) Key {
 // NOTE: `plain` may alias the ciphertext part of `out`.
 pub fn seal(out: []u8, plain: []const u8, nonce: Nonce, key: Key) void {
     std.debug.assert(out.len == sealedLength(plain.len));
-    SecretBox.seal(out[nonce_length..], plain, nonce, key);
+    const box = out[nonce_length..];
+    const status = sodium.crypto_secretbox_detached(
+        box[tag_length..].ptr,
+        box[0..tag_length].ptr,
+        plain.ptr,
+        plain.len,
+        &nonce,
+        &key,
+    );
+    std.debug.assert(status == 0);
     out[0..nonce_length].* = nonce;
 }
 
@@ -41,7 +58,18 @@ pub fn open(sealed: []u8, key: Key) error{DecryptionFailed}![]u8 {
     const nonce = sealed[0..nonce_length].*;
     const box = sealed[nonce_length..];
     const plain = box[tag_length..];
-    SecretBox.open(plain, box, nonce, key) catch return error.DecryptionFailed;
+    const status = sodium.crypto_secretbox_open_detached(
+        plain.ptr,
+        plain.ptr,
+        box[0..tag_length].ptr,
+        plain.len,
+        &nonce,
+        &key,
+    );
+    if (status != 0) {
+        return error.DecryptionFailed;
+    }
+
     return plain;
 }
 
