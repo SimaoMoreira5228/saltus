@@ -6,6 +6,7 @@ const sessions = @import("../wormhole/session.zig");
 const Channel = @import("channel.zig").Channel;
 const disk = @import("disk.zig");
 const messages = @import("message.zig");
+const Meter = @import("meter.zig").Meter;
 
 const Io = std.Io;
 const Message = messages.Message;
@@ -20,9 +21,9 @@ pub fn send(
     channel: *Channel,
     path: [:0]const u8,
     name: [:0]const u8,
-    progress: std.Progress.Node,
+    meter: *Meter,
 ) !void {
-    const source = try scan(channel.route, path, name, progress);
+    const source = try scan(channel.route, path, name, meter);
     defer bale.bale_source_destroy(source);
 
     const manifest = bale.bale_source_get_manifest(source);
@@ -50,9 +51,14 @@ pub fn send(
     );
     try disk.check(decoded, &failure);
 
-    const node = progress.start("chunks sent", count);
-    defer node.end();
+    var total: u64 = 0;
+    for (0..count) |i| {
+        total += wanted[i].length;
+    }
+    meter.begin("sending", total, channel.route);
+    errdefer meter.end();
 
+    var sent: u64 = 0;
     for (0..count) |i| {
         var chunk: bale.bale_chunk = undefined;
         try disk.check(bale.bale_source_read(source, &wanted[i], &chunk, &failure), &failure);
@@ -61,8 +67,10 @@ pub fn send(
             chunk.header.data[0..chunk.header.size],
             chunk.data.data[0..chunk.data.size],
         });
-        node.completeOne();
+        sent += wanted[i].length;
+        meter.update(sent);
     }
+    meter.end();
 
     const done: Message = try .receive(&channel.incoming);
     if (done.kind != .committed) {
@@ -74,7 +82,7 @@ fn scan(
     route: @FieldType(Channel, "route"),
     path: [:0]const u8,
     name: [:0]const u8,
-    progress: std.Progress.Node,
+    meter: *Meter,
 ) !?*bale.bale_source {
     const input: bale.bale_input = .{
         .path = path.ptr,
@@ -95,16 +103,16 @@ fn scan(
     try disk.check(bale.bale_scan_start(&input, 1, &options, &scanner, &failure), &failure);
     defer bale.bale_scan_destroy(scanner);
 
-    const node = progress.start("KiB hashed", 0);
-    defer node.end();
-
+    meter.begin("hashing", 0, null);
+    errdefer meter.end();
     var done = false;
     while (!done) {
         try disk.check(bale.bale_scan_step(scanner, &done, &failure), &failure);
         const hashed = bale.bale_scan_get_progress(scanner);
-        node.setEstimatedTotalItems(@intCast(hashed.total_bytes / 1024));
-        node.setCompletedItems(@intCast(hashed.bytes / 1024));
+        meter.total = hashed.total_bytes;
+        meter.update(hashed.bytes);
     }
+    meter.end();
 
     var source: ?*bale.bale_source = null;
     try disk.check(bale.bale_scan_finish(scanner, &source, &failure), &failure);
@@ -192,7 +200,7 @@ pub fn accept(
     channel: *Channel,
     offered: Offered,
     target: Target,
-    progress: std.Progress.Node,
+    meter: *Meter,
 ) !Report {
     try Io.Dir.cwd().createDirPath(io, target.directory);
     try Io.Dir.cwd().createDirPath(io, target.state_directory);
@@ -225,8 +233,8 @@ pub fn accept(
     const missing = bale.bale_receiver_get_progress(receiver);
     try messages.send(&channel.outgoing, .want, &.{want.data[0..want.size]});
 
-    try fetch(arena, channel, receiver, progress);
-    try commit(arena, receiver, target);
+    try fetch(arena, channel, receiver, meter);
+    try commit(arena, receiver, target, offered.bytes, meter);
     try messages.send(&channel.outgoing, .committed, &.{});
 
     return .{
@@ -272,11 +280,12 @@ fn fetch(
     arena: std.mem.Allocator,
     channel: *Channel,
     receiver: ?*bale.bale_receiver,
-    progress: std.Progress.Node,
+    meter: *Meter,
 ) !void {
-    var remaining = bale.bale_receiver_get_progress(receiver).missing_chunks;
-    const node = progress.start("chunks received", @intCast(remaining));
-    defer node.end();
+    const missing = bale.bale_receiver_get_progress(receiver);
+    var remaining = missing.missing_chunks;
+    meter.begin("receiving", missing.missing_bytes, channel.route);
+    errdefer meter.end();
 
     const buffer = try arena.alloc(u8, max_chunk);
     while (remaining != 0) {
@@ -301,11 +310,18 @@ fn fetch(
             return error.InvalidMessage;
         }
         remaining -= 1;
-        node.completeOne();
+        meter.update(missing.missing_bytes - bale.bale_receiver_get_progress(receiver).missing_bytes);
     }
+    meter.end();
 }
 
-fn commit(arena: std.mem.Allocator, receiver: ?*bale.bale_receiver, target: Target) !void {
+fn commit(
+    arena: std.mem.Allocator,
+    receiver: ?*bale.bale_receiver,
+    target: Target,
+    total: u64,
+    meter: *Meter,
+) !void {
     const policy = disk.extractPolicy(target.replace);
     const directory = try arena.dupeSentinel(u8, target.directory, 0);
 
@@ -313,8 +329,12 @@ fn commit(arena: std.mem.Allocator, receiver: ?*bale.bale_receiver, target: Targ
     const started = bale.bale_receiver_commit_start(receiver, directory, &policy, &failure);
     try disk.check(started, &failure);
 
+    meter.begin("writing", total, null);
+    errdefer meter.end();
     var done = false;
     while (!done) {
         try disk.check(bale.bale_receiver_commit_step(receiver, &done, &failure), &failure);
+        meter.update(bale.bale_receiver_get_commit_progress(receiver).bytes);
     }
+    meter.end();
 }

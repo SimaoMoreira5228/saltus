@@ -1,5 +1,6 @@
 const std = @import("std");
 
+const interfaces = @import("interfaces.zig");
 const keys = @import("keys.zig");
 
 const Io = std.Io;
@@ -9,6 +10,7 @@ const IpAddress = Io.net.IpAddress;
 pub const public_relay = "transit.magic-wormhole.io:4001";
 
 const max_candidates = 16;
+const max_local_addresses = 8;
 const acceptors = 2;
 const relay_head_start: Io.Duration = .fromSeconds(2);
 const connect_timeout: Io.Duration = .fromSeconds(30);
@@ -178,13 +180,26 @@ pub const Transit = struct {
         var server = try any.listen(io, .{});
         errdefer server.deinit(io);
 
+        var buffer: [max_local_addresses]interfaces.Ip4 = undefined;
+        var addresses: []const interfaces.Ip4 = interfaces.collect(&buffer);
+        if (addresses.len == 0) {
+            addresses = &.{.{ 127, 0, 0, 1 }};
+        }
+
         var hints: std.ArrayList(Hint) = .empty;
-        try hints.append(arena, .{
-            .type = "direct-tcp-v1",
-            .hostname = try localAddress(io, arena),
-            .port = server.socket.address.getPort(),
-            .priority = 0,
-        });
+        for (addresses) |address| {
+            try hints.append(arena, .{
+                .type = "direct-tcp-v1",
+                .hostname = try std.fmt.allocPrint(arena, "{d}.{d}.{d}.{d}", .{
+                    address[0],
+                    address[1],
+                    address[2],
+                    address[3],
+                }),
+                .port = server.socket.address.getPort(),
+                .priority = 0,
+            });
+        }
 
         if (relay) |endpoint| {
             const through = try arena.dupe(Hint, &.{.{
@@ -341,20 +356,6 @@ fn discard(io: Io, outcome: Outcome) void {
         },
         .timeout => {},
     }
-}
-
-// NOTE: std has no interface enumeration, so only the address of the default route is offered.
-// Connecting a datagram socket picks that address without sending anything.
-fn localAddress(io: Io, arena: std.mem.Allocator) ![]const u8 {
-    const outside: IpAddress = .{ .ip4 = .{ .bytes = .{ 192, 0, 2, 1 }, .port = 9 } };
-    const probe = outside.connect(io, .{ .mode = .dgram, .protocol = .udp }) catch return "127.0.0.1";
-    defer probe.close(io);
-
-    const bytes = switch (probe.socket.address) {
-        .ip4 => |ip4| ip4.bytes,
-        .ip6 => return "127.0.0.1",
-    };
-    return std.fmt.allocPrint(arena, "{d}.{d}.{d}.{d}", .{ bytes[0], bytes[1], bytes[2], bytes[3] });
 }
 
 test "endpoint parsing" {

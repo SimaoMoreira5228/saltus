@@ -8,6 +8,10 @@
             .url = "git+https://github.com/SimaoMoreira5228/bale.git#809e4552a751c5de8632ffd9e4d5ecb13e4835ad",
             .hash = "bale-0.1.0-D1mMJbPEHwANnpNi2TYtNLM90JyTuaYMLCn8AjDmM4cH",
         },
+        .qrcodegen = .{
+            .url = "https://github.com/nayuki/QR-Code-generator/archive/refs/tags/v1.8.0.tar.gz",
+            .hash = "N-V-__8AAAUNCgASJ_dmT6fMkp5FaScvuePW99OrKCHaieoN",
+        },
     },
     .paths = .{
         "build.zig",

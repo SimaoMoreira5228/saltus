@@ -5,6 +5,7 @@ const transit = @import("../wormhole/transit.zig");
 const Channel = @import("channel.zig").Channel;
 const chunks = @import("chunks.zig");
 const disk = @import("disk.zig");
+const Meter = @import("meter.zig").Meter;
 
 const Io = std.Io;
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -49,7 +50,7 @@ pub fn run(
     session: *Session,
     source: Source,
     options: Options,
-    progress: std.Progress.Node,
+    meter: *Meter,
 ) !void {
     const entry = switch (source) {
         .text => |text| return sendText(session, text),
@@ -59,7 +60,7 @@ pub fn run(
     if (session.peer_takes_chunks) {
         const channel: *Channel = try .offer(io, session, .{ .bale = .{} }, options.relay);
         defer channel.close();
-        return chunks.send(session.arena, channel, entry.path, entry.name, progress);
+        return chunks.send(session.arena, channel, entry.path, entry.name, meter);
     }
 
     if (entry.kind == .file) {
@@ -68,10 +69,16 @@ pub fn run(
         };
         const channel: *Channel = try .offer(io, session, offer, options.relay);
         defer channel.close();
-        return stream(io, channel, entry.path, entry.size, progress);
+        return stream(io, channel, entry.path, entry.size, meter);
     }
 
-    const zip = try disk.packDirectory(io, session.arena, entry.path, options.temporary_directory);
+    const zip = try disk.packDirectory(
+        io,
+        session.arena,
+        entry.path,
+        options.temporary_directory,
+        meter,
+    );
     defer Io.Dir.cwd().deleteFile(io, zip.zip_path) catch |err| {
         std.log.warn("could not remove {s}: {t}", .{ zip.zip_path, err });
     };
@@ -87,7 +94,7 @@ pub fn run(
     };
     const channel: *Channel = try .offer(io, session, offer, options.relay);
     defer channel.close();
-    try stream(io, channel, zip.zip_path, zip.zip_size, progress);
+    try stream(io, channel, zip.zip_path, zip.zip_size, meter);
 }
 
 fn sendText(session: *Session, text: []const u8) !void {
@@ -105,15 +112,14 @@ fn stream(
     channel: *Channel,
     path: []const u8,
     size: u64,
-    progress: std.Progress.Node,
+    meter: *Meter,
 ) !void {
     const file = try Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);
     var file_reader = file.reader(io, &.{});
 
-    const node = progress.start("KiB sent", @intCast(size / 1024));
-    defer node.end();
-
+    meter.begin("sending", size, channel.route);
+    errdefer meter.end();
     var hasher = Sha256.init(.{});
     var sent: u64 = 0;
     while (sent < size) {
@@ -124,8 +130,9 @@ fn stream(
         hasher.update(payload[0..wanted]);
         try channel.outgoing.send(wanted);
         sent += wanted;
-        node.setCompletedItems(@intCast(sent / 1024));
+        meter.update(sent);
     }
+    meter.end();
 
     const Ack = struct {
         ack: []const u8,

@@ -2,6 +2,8 @@ const std = @import("std");
 
 const Channel = @import("transfer/channel.zig").Channel;
 const chunks = @import("transfer/chunks.zig");
+const qr_code = @import("qr_code.zig");
+const Meter = @import("transfer/meter.zig").Meter;
 const receiving = @import("transfer/receive.zig");
 const sending = @import("transfer/send.zig");
 const codes = @import("wormhole/code.zig");
@@ -166,17 +168,18 @@ fn send(
     try session.create(io, arena, options.mailbox, codes.default_word_count);
     defer session.close();
 
+    const uri = try std.fmt.allocPrintSentinel(arena, "wormhole-transfer:{s}", .{session.code}, 0);
+    try qr_code.print(io, console.output, uri);
     try console.say("code: {s}", .{session.code});
     try console.say("on the other side: saltus receive {s}", .{session.code});
     try session.establish();
 
-    const progress = std.Progress.start(io, .{});
-    defer progress.end();
+    var meter: Meter = try .init(io);
     const sending_options: sending.Options = .{
         .relay = relay,
         .temporary_directory = temporary_directory,
     };
-    try sending.run(io, &session, source, sending_options, progress);
+    try sending.run(io, &session, source, sending_options, &meter);
 
     session.mood = .happy;
     std.log.info("sent", .{});
@@ -238,9 +241,8 @@ fn receive(
         return error.Rejected;
     }
 
-    const progress = std.Progress.start(io, .{});
-    defer progress.end();
-    try incoming.accept(io, &session, options.output, options.replace, relay, progress);
+    var meter: Meter = try .init(io);
+    try incoming.accept(io, &session, options.output, options.replace, relay, &meter);
 
     session.mood = .happy;
     std.log.info("received", .{});
@@ -264,9 +266,8 @@ fn receiveChunks(
         return error.Rejected;
     }
 
-    const progress = std.Progress.start(console.io, .{});
-    defer progress.end();
-    const report = try chunks.accept(console.io, arena, channel, offered, target, progress);
+    var meter: Meter = try .init(console.io);
+    const report = try chunks.accept(console.io, arena, channel, offered, target, &meter);
 
     std.log.info("received {Bi:.1}, {Bi:.1} already here", .{
         report.received_bytes,
@@ -318,6 +319,7 @@ test {
     _ = receiving;
     _ = sending;
     _ = chunks;
+    _ = @import("transfer/meter.zig");
     _ = codes;
     _ = sessions;
     _ = transit;

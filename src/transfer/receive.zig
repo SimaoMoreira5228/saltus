@@ -4,6 +4,7 @@ const sessions = @import("../wormhole/session.zig");
 const transit = @import("../wormhole/transit.zig");
 const Channel = @import("channel.zig").Channel;
 const disk = @import("disk.zig");
+const Meter = @import("meter.zig").Meter;
 
 const Io = std.Io;
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -65,7 +66,7 @@ pub const Incoming = struct {
         directory: []const u8,
         replace: bool,
         relay: ?transit.Endpoint,
-        progress: std.Progress.Node,
+        meter: *Meter,
     ) !void {
         const arena = session.arena;
         const root = try arena.dupeSentinel(u8, directory, 0);
@@ -85,7 +86,7 @@ pub const Incoming = struct {
 
         if (incoming.kind == .file) {
             try destination.beginFile(name);
-            try body.copy(incoming.offer.file.?.filesize, &destination, progress);
+            try body.copy(incoming.offer.file.?.filesize, &destination, meter);
             try destination.commit();
             return body.acknowledge();
         }
@@ -99,7 +100,7 @@ pub const Incoming = struct {
         {
             defer zip.close(io);
             var writer = zip.writerStreaming(io, &.{});
-            try body.copy(offer.zipsize, &writer.interface, progress);
+            try body.copy(offer.zipsize, &writer.interface, meter);
         }
 
         try destination.createDirectory(name);
@@ -115,9 +116,9 @@ const Body = struct {
     hasher: Sha256,
 
     // SECURITY: the peer never gets to write more than the size the user agreed to.
-    fn copy(body: *Body, size: u64, sink: anytype, progress: std.Progress.Node) !void {
-        const node = progress.start("KiB received", @intCast(size / 1024));
-        defer node.end();
+    fn copy(body: *Body, size: u64, sink: anytype, meter: *Meter) !void {
+        meter.begin("receiving", size, body.channel.route);
+        errdefer meter.end();
 
         var received: u64 = 0;
         while (received < size) {
@@ -129,8 +130,9 @@ const Body = struct {
             body.hasher.update(data);
             try sink.writeAll(data);
             received += data.len;
-            node.setCompletedItems(@intCast(received / 1024));
+            meter.update(received);
         }
+        meter.end();
     }
 
     fn acknowledge(body: *Body) !void {

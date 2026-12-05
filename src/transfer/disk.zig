@@ -2,6 +2,8 @@ const std = @import("std");
 
 const bale = @import("bale");
 
+const Meter = @import("meter.zig").Meter;
+
 const Io = std.Io;
 
 pub const Directory = struct {
@@ -25,6 +27,7 @@ pub fn packDirectory(
     arena: std.mem.Allocator,
     path: []const u8,
     temporary_directory: []const u8,
+    meter: *Meter,
 ) !Directory {
     const input: bale.bale_input = .{
         .path = (try arena.dupeSentinel(u8, path, 0)).ptr,
@@ -37,10 +40,16 @@ pub fn packDirectory(
     try check(bale.bale_pack_zip_start(&input, 1, zip_path, null, &pack, &failure), &failure);
     defer bale.bale_pack_destroy(pack);
 
+    meter.begin("zipping", 0, null);
+    errdefer meter.end();
     var done = false;
     while (!done) {
         try check(bale.bale_pack_step(pack, &done, &failure), &failure);
+        const stepped = bale.bale_pack_get_progress(pack);
+        meter.total = stepped.total_bytes;
+        meter.update(stepped.bytes);
     }
+    meter.end();
 
     for (0..bale.bale_pack_skipped_count(pack)) |i| {
         const skipped = bale.bale_pack_skipped_at(pack, i);
