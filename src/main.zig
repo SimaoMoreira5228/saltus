@@ -2,6 +2,7 @@ const std = @import("std");
 
 const Channel = @import("transfer/channel.zig").Channel;
 const chunks = @import("transfer/chunks.zig");
+const code_prompt = @import("code_prompt.zig");
 const qr_code = @import("qr_code.zig");
 const Meter = @import("transfer/meter.zig").Meter;
 const receiving = @import("transfer/receive.zig");
@@ -193,7 +194,9 @@ fn receive(
 ) !void {
     const io = console.io;
     const relay = if (options.relay) |text| try transit.Endpoint.parse(text) else null;
-    const code = options.operand orelse try arena.dupe(u8, try console.ask("code: "));
+    var code_buffer: [256]u8 = undefined;
+    const code = options.operand orelse
+        try code_prompt.read(io, console.input, console.output, &code_buffer);
 
     var session: sessions.Session = undefined;
     try session.join(io, arena, options.mailbox, code);
@@ -293,6 +296,7 @@ fn describe(err: anyerror) []const u8 {
         error.InvalidCode => "a code looks like 7-guitarist-revenge",
         error.PeerUnreachable => "could not connect to the other side",
         error.Rejected => "transfer rejected",
+        error.Interrupted => "interrupted",
         error.EndOfStream, error.ReadFailed, error.WriteFailed => "the connection was lost",
         error.NoStateDirectory => "set HOME or XDG_STATE_HOME so transfers can resume",
         error.UnsupportedSource => "only files and folders can be sent",
@@ -306,6 +310,7 @@ test {
     _ = receiving;
     _ = sending;
     _ = chunks;
+    _ = code_prompt;
     _ = @import("transfer/disk.zig");
     _ = @import("transfer/meter.zig");
     _ = codes;
