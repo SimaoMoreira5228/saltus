@@ -104,6 +104,7 @@ fn deliver(
 ) !void {
     var inputs: []bale.bale_input = &.{};
     const offer: sessions.Offer = switch (source) {
+        .stdin => return error.UnsupportedStream,
         .text => |text| .{ .message = text },
         .entries => |entries| offer: {
             inputs = try arena.alloc(bale.bale_input, entries.len);

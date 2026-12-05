@@ -11,6 +11,7 @@ pub const app_id = "lothar.com/wormhole/text-or-file-xfer";
 pub const public_mailbox = "ws://relay.magic-wormhole.io:4000/v1";
 
 const chunks_payload = "bale-chunks-v1";
+const stream_payload = "stream-v1";
 const iroh_transport = "iroh";
 
 pub const FileOffer = struct {
@@ -32,8 +33,13 @@ pub const BaleOffer = struct {
     bytes: u64,
 };
 
+pub const StreamOffer = struct {
+    name: []const u8,
+};
+
 pub const Offer = struct {
     bale: ?BaleOffer = null,
+    stream: ?StreamOffer = null,
     message: ?[]const u8 = null,
     file: ?FileOffer = null,
     directory: ?DirectoryOffer = null,
@@ -57,6 +63,11 @@ const Version = struct {
         }
 
         return listed(version.app_versions.payload, chunks_payload);
+    }
+
+    fn takesStream(version: Version) bool {
+        return version.app_versions.saltus != null and
+            listed(version.app_versions.payload, stream_payload);
     }
 
     fn takesIroh(version: Version) bool {
@@ -98,6 +109,7 @@ pub const Session = struct {
     received: u32,
     mood: mailboxes.Mood,
     peer_takes_chunks: bool,
+    peer_takes_stream: bool,
     peer_takes_iroh: bool,
 
     // NOTE: `session` must not move until `close`, for `create` and `join` alike.
@@ -151,7 +163,7 @@ pub const Session = struct {
         const ours: Version = .{
             .app_versions = .{
                 .saltus = 1,
-                .payload = &.{chunks_payload},
+                .payload = &.{ chunks_payload, stream_payload },
                 .transports = if (iroh.enabled) &.{iroh_transport} else &.{},
             },
         };
@@ -167,6 +179,7 @@ pub const Session = struct {
         };
         const version = try session.parse(Version, theirs_version);
         session.peer_takes_chunks = version.takesChunks();
+        session.peer_takes_stream = version.takesStream();
         session.peer_takes_iroh = version.takesIroh();
     }
 
@@ -223,6 +236,7 @@ pub const Session = struct {
         session.received = 0;
         session.mood = .errory;
         session.peer_takes_chunks = false;
+        session.peer_takes_stream = false;
         session.peer_takes_iroh = false;
         try session.mailbox.connect(io, arena, url, app_id);
     }

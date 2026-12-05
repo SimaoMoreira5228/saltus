@@ -44,9 +44,12 @@ const bundle_name = "saltus-files";
 // NOTE: the names travel in one mailbox message, which holds 256 KiB of hex.
 const max_offered_names = 64 * 1024;
 
+const stream_name = "stdin";
+
 pub const Source = union(enum) {
     text: []const u8,
     entries: []const Entry,
+    stdin,
 
     pub fn fromPaths(io: Io, arena: std.mem.Allocator, paths: []const []const u8) !Source {
         const entries = try arena.alloc(Entry, paths.len);
@@ -85,6 +88,7 @@ pub fn run(
     const entries = switch (source) {
         .text => |text| return sendText(session, text),
         .entries => |entries| entries,
+        .stdin => return sendStdin(io, session, options, meter),
     };
     const first = entries[0];
 
@@ -184,6 +188,75 @@ fn stream(
     }
     meter.end();
 
+    try confirm(channel, &hasher);
+}
+
+fn sendStdin(io: Io, session: *Session, options: Options, meter: *Meter) !void {
+    var input = Io.File.stdin().readerStreaming(io, &.{});
+    if (!session.peer_takes_stream) {
+        return spool(io, session, &input.interface, options, meter);
+    }
+
+    const offer: sessions.Offer = .{ .stream = .{ .name = stream_name } };
+    const channel: *Channel = try .offer(io, session, offer, options.relay, options.iroh);
+    defer channel.close();
+
+    meter.begin("sending", Meter.unknown, channel.route);
+    errdefer meter.end();
+    var hasher = Sha256.init(.{});
+    var sent: u64 = 0;
+    while (true) {
+        const payload = channel.outgoing.payload();
+        const length = try input.interface.readSliceShort(payload);
+
+        // NOTE: an empty record ends the stream, so a lost connection cannot pass for the end.
+        hasher.update(payload[0..length]);
+        try channel.outgoing.send(length);
+        if (length == 0) {
+            break;
+        }
+
+        sent += length;
+        meter.update(sent);
+    }
+    meter.end();
+
+    try confirm(channel, &hasher);
+}
+
+// NOTE: stock wormhole needs the size up front, so the input is saved before it is offered.
+fn spool(
+    io: Io,
+    session: *Session,
+    input: *Io.Reader,
+    options: Options,
+    meter: *Meter,
+) anyerror!void {
+    const path = try disk.temporaryPath(io, session.arena, options.temporary_directory);
+    const file = try Io.Dir.cwd().createFile(io, path, .{ .exclusive = true });
+    defer Io.Dir.cwd().deleteFile(io, path) catch |err| {
+        std.log.warn("could not remove {s}: {t}", .{ path, err });
+    };
+
+    const size = size: {
+        defer file.close(io);
+        var buffer: [64 * 1024]u8 = undefined;
+        var writer = file.writerStreaming(io, &buffer);
+        const size = try input.streamRemaining(&writer.interface);
+        try writer.interface.flush();
+        break :size size;
+    };
+
+    const entries: []const Entry = &.{.{
+        .path = path,
+        .name = stream_name,
+        .kind = .file,
+        .size = size,
+    }};
+    try run(io, session, .{ .entries = entries }, options, meter);
+}
+
+fn confirm(channel: *Channel, hasher: *Sha256) !void {
     const Ack = struct {
         ack: []const u8,
         sha256: ?[]const u8 = null,

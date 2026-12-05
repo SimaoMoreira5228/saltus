@@ -462,6 +462,38 @@ def pair_and_send(clients, root):
     assert filecmp.cmp(source, root / "from contact" / source.name, shallow=False)
 
 
+def stream_from_stdin(clients, root):
+    data = os.urandom(3 * 1024 * 1024 + 5)
+    for receiver in ("saltus", "wormhole"):
+        output = root / f"streamed to {receiver}"
+        output.mkdir()
+        sending = subprocess.Popen(
+            clients.send("saltus", None, "-", text=False),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            code = sending.stdout.readline().decode().removeprefix("code: ").strip()
+            receiving = subprocess.Popen(
+                clients.receive(receiver, code, output),
+                cwd=output,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            try:
+                _, sent_errors = sending.communicate(data, timeout=TIMEOUT)
+                _, received_errors = receiving.communicate(timeout=TIMEOUT)
+            finally:
+                receiving.kill()
+        finally:
+            sending.kill()
+
+        assert sending.returncode == 0 and receiving.returncode == 0, sent_errors + received_errors
+        assert (output / "stdin").read_bytes() == data
+        assert not list(output.glob(".saltus-*"))
+
+
 def send_by_ticket(clients, root):
     source = root / "by ticket.bin"
     source.write_bytes(os.urandom(300000))
@@ -562,6 +594,9 @@ def run_cases(clients, root):
 
     pair_and_send(clients, root)
     print("ok  paired contacts send to each other without a code")
+
+    stream_from_stdin(clients, root)
+    print("ok  standard input streams to saltus and arrives as a file at wormhole")
 
     send_by_ticket(clients, root)
     print("ok  a ticket serves only whoever has all of it")

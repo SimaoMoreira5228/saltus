@@ -7,6 +7,8 @@ const Io = std.Io;
 const redraw_interval: Io.Duration = .fromMilliseconds(100);
 
 pub const Meter = struct {
+    pub const unknown = std.math.maxInt(u64);
+
     io: Io,
     enabled: bool,
     active: bool,
@@ -83,6 +85,16 @@ pub const Meter = struct {
     }
 
     fn describe(meter: *const Meter, writer: *Io.Writer, elapsed_nanoseconds: u64) !void {
+        if (meter.total == unknown) {
+            const rate = @as(u128, meter.done) * std.time.ns_per_s / @max(elapsed_nanoseconds, 1);
+            try writer.print("{s} {Bi:.1}  {Bi:.1}/s", .{
+                meter.label,
+                meter.done,
+                @as(u64, @intCast(rate)),
+            });
+            return meter.describeRoute(writer);
+        }
+
         const done = @min(meter.done, meter.total);
         const percent = if (meter.total == 0) 100 else @as(u128, done) * 100 / meter.total;
         const rate = @as(u128, done) * std.time.ns_per_s / @max(elapsed_nanoseconds, 1);
@@ -98,6 +110,10 @@ pub const Meter = struct {
             const seconds: u64 = @intCast((meter.total - done) / rate);
             try writer.print("  ETA {d}:{d:0>2}", .{ seconds / 60, seconds % 60 });
         }
+        try meter.describeRoute(writer);
+    }
+
+    fn describeRoute(meter: *const Meter, writer: *Io.Writer) !void {
         if (meter.route) |route| {
             try writer.print("  {s}", .{route.label()});
         }
@@ -116,4 +132,9 @@ test "progress line carries rate, time left and route" {
         "sending 33%  100.0MiB of 300.0MiB  100.0MiB/s  ETA 0:02  relay",
         writer.buffered(),
     );
+
+    meter.total = Meter.unknown;
+    writer.end = 0;
+    try meter.describe(&writer, std.time.ns_per_s);
+    try std.testing.expectEqualStrings("sending 100.0MiB  100.0MiB/s  relay", writer.buffered());
 }

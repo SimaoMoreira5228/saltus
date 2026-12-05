@@ -10,7 +10,7 @@ const Io = std.Io;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const Session = sessions.Session;
 
-pub const Kind = enum { text, file, directory, chunks };
+pub const Kind = enum { text, file, directory, stream, chunks };
 
 pub const Incoming = struct {
     kind: Kind,
@@ -36,6 +36,9 @@ pub const Incoming = struct {
             }
             if (peer == null) {
                 continue;
+            }
+            if (known.stream != null) {
+                return .{ .kind = .stream, .offer = known, .peer = peer };
             }
             if (known.bale != null) {
                 return .{ .kind = .chunks, .offer = known, .peer = peer };
@@ -73,6 +76,7 @@ pub const Incoming = struct {
         const name = try disk.entryName(arena, switch (incoming.kind) {
             .file => incoming.offer.file.?.filename,
             .directory => incoming.offer.directory.?.dirname,
+            .stream => incoming.offer.stream.?.name,
             .text, .chunks => unreachable,
         });
 
@@ -91,8 +95,15 @@ pub const Incoming = struct {
             return body.acknowledge();
         }
 
+        if (incoming.kind == .stream) {
+            try destination.beginFile(name);
+            try body.drain(&destination, meter);
+            try destination.commit();
+            return body.acknowledge();
+        }
+
         const offer = incoming.offer.directory.?;
-        const zip_path = try disk.temporaryZipPath(io, arena, directory);
+        const zip_path = try disk.temporaryPath(io, arena, directory);
         const zip = try Io.Dir.cwd().createFile(io, zip_path, .{ .exclusive = true });
         defer Io.Dir.cwd().deleteFile(io, zip_path) catch |err| {
             std.log.warn("could not remove {s}: {t}", .{ zip_path, err });
@@ -125,6 +136,26 @@ const Body = struct {
             const data = try body.channel.incoming.next();
             if (data.len > size - received) {
                 return error.TooMuchData;
+            }
+
+            body.hasher.update(data);
+            try sink.writeAll(data);
+            received += data.len;
+            meter.update(received);
+        }
+        meter.end();
+    }
+
+    // NOTE: a stream has no size to hold the sender to; it ends with an empty record.
+    fn drain(body: *Body, sink: anytype, meter: *Meter) !void {
+        meter.begin("receiving", Meter.unknown, body.channel.route);
+        errdefer meter.end();
+
+        var received: u64 = 0;
+        while (true) {
+            const data = try body.channel.incoming.next();
+            if (data.len == 0) {
+                break;
             }
 
             body.hasher.update(data);

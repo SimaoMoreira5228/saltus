@@ -13,11 +13,11 @@ pub const Directory = struct {
     files: u64,
 };
 
-pub fn temporaryZipPath(io: Io, arena: std.mem.Allocator, directory: []const u8) ![:0]const u8 {
+pub fn temporaryPath(io: Io, arena: std.mem.Allocator, directory: []const u8) ![:0]const u8 {
     var random: [8]u8 = undefined;
     io.random(&random);
 
-    const name = try std.fmt.allocPrint(arena, ".saltus-{x}.zip", .{&random});
+    const name = try std.fmt.allocPrint(arena, ".saltus-{x}.tmp", .{&random});
     const path = try std.fs.path.join(arena, &.{ directory, name });
     return arena.dupeSentinel(u8, path, 0);
 }
@@ -29,7 +29,7 @@ pub fn packZip(
     temporary_directory: []const u8,
     meter: *Meter,
 ) !Directory {
-    const zip_path = try temporaryZipPath(io, arena, temporary_directory);
+    const zip_path = try temporaryPath(io, arena, temporary_directory);
 
     var failure: bale.bale_error = undefined;
     var pack: ?*bale.bale_pack = null;

@@ -26,6 +26,7 @@ const Io = std.Io;
 const usage =
     \\usage:
     \\  saltus send <files or folders>          code, or pick a nearby device
+    \\  saltus send -                           stream standard input, with a code
     \\  saltus send --text <message>
     \\  saltus send --ticket <files or folders>  a long string instead of a code, no server
     \\  saltus send --to <contact|nearby name|ip[:port]> <files or folders | --text message>
@@ -105,7 +106,7 @@ const Options = struct {
                 options.mailbox = try value(args, &i);
             } else if (is(arg, "--transit")) {
                 options.relay = try value(args, &i);
-            } else if (std.mem.startsWith(u8, arg, "-")) {
+            } else if (std.mem.startsWith(u8, arg, "-") and arg.len > 1) {
                 return error.Usage;
             } else {
                 try operands.append(arena, arg);
@@ -115,6 +116,14 @@ const Options = struct {
         options.operands = operands.items;
         const has_path = options.operands.len != 0;
         const has_text = options.text != null;
+        for (options.operands) |operand| {
+            const streams = std.mem.eql(u8, operand, "-");
+            const code_only = options.command == .send and options.operands.len == 1 and
+                options.to == null and !options.ticket and !options.verify;
+            if (streams and !code_only) {
+                return error.Usage;
+            }
+        }
         if (options.command == .send and has_path == has_text) {
             return error.Usage;
         }
@@ -313,8 +322,11 @@ fn send(
 ) !void {
     const io = console.io;
     const relay = if (options.relay) |text| try transit.Endpoint.parse(text) else null;
+    const streams = options.operands.len == 1 and std.mem.eql(u8, options.operands[0], "-");
     const source: sending.Source = if (options.text) |text|
         .{ .text = text }
+    else if (streams)
+        .stdin
     else
         try .fromPaths(io, arena, options.operands);
 
@@ -333,7 +345,8 @@ fn send(
     try console.say("code: {s}", .{session.code});
     try console.say("on the other side: saltus receive {s}", .{session.code});
     // NOTE: a nearby device has no verifier to compare, so `--verify` keeps to the code.
-    const picks_nearby = !options.code_only and !options.verify and try console.interactive();
+    const picks_nearby = !streams and !options.code_only and !options.verify and
+        try console.interactive();
     var meter: Meter = try .init(io);
     if (picks_nearby) {
         const own = try nearby.alias(arena, .{
@@ -429,6 +442,10 @@ fn receive(
 
     const incoming: receiving.Incoming = try .wait(&session);
     switch (incoming.kind) {
+        .stream => {
+            const stream = incoming.offer.stream.?;
+            try console.say("stream {f}, size unknown", .{sessions.printable(stream.name)});
+        },
         .text => {
             try console.say("{f}", .{sessions.printable(incoming.offer.message.?)});
             try incoming.acknowledgeText(&session);
