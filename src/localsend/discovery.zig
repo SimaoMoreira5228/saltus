@@ -3,6 +3,7 @@ const std = @import("std");
 const interfaces = @import("../wormhole/interfaces.zig");
 const protocol = @import("protocol.zig");
 const server_module = @import("server.zig");
+const sweep = @import("sweep.zig");
 const tls = @import("tls.zig");
 
 const Io = std.Io;
@@ -32,6 +33,8 @@ extern fn saltus_multicast_receive(
 extern fn saltus_multicast_close(handle: isize) void;
 
 const poll_milliseconds = 100;
+const multicast_patience: Io.Duration = .fromSeconds(2);
+const wanted_patience: Io.Duration = .fromSeconds(4);
 const quick_announcements = 4;
 const quick_interval: Io.Duration = .fromMilliseconds(700);
 const steady_interval: Io.Duration = .fromSeconds(3);
@@ -115,7 +118,7 @@ const Collector = struct {
     mutex: Io.Mutex = .init,
     devices: std.ArrayList(Found) = .empty,
 
-    fn add(collector: *Collector, device: protocol.Device, from: IpAddress) !void {
+    pub fn add(collector: *Collector, device: protocol.Device, from: IpAddress) !void {
         const https = std.mem.eql(u8, device.protocol orelse "https", "https");
         if (!https or device.fingerprint.len != @sizeOf(tls.Fingerprint)) {
             return;
@@ -166,7 +169,10 @@ const Collector = struct {
 pub const Search = struct {
     server: server_module.Server,
     serving: ?Io.Future(Io.Cancelable!void),
-    multicast: Multicast,
+    multicast: ?Multicast,
+    opened: Io.Timestamp,
+    swept: bool,
+    identity: *tls.Identity,
     collector: Collector,
     announcement: []const u8,
     announced: ?Io.Timestamp,
@@ -192,9 +198,17 @@ pub const Search = struct {
         device.announce = true;
         search.announcement = try protocol.stringify(arena, device);
 
-        search.multicast = try .open();
-        errdefer search.multicast.close();
+        search.multicast = Multicast.open() catch |err| none: {
+            std.log.debug("no multicast: {t}", .{err});
+            break :none null;
+        };
+        errdefer if (search.multicast) |*multicast| {
+            multicast.close();
+        };
 
+        search.identity = identity;
+        search.opened = .now(io, .awake);
+        search.swept = false;
         search.serving = null;
         search.announced = null;
         search.announcements = 0;
@@ -203,7 +217,9 @@ pub const Search = struct {
 
     pub fn close(search: *Search) void {
         search.pause();
-        search.multicast.close();
+        if (search.multicast) |*multicast| {
+            multicast.close();
+        }
         search.server.deinit();
     }
 
@@ -225,6 +241,16 @@ pub const Search = struct {
     // NOTE: waits a short while for one datagram, so callers loop on this.
     pub fn step(search: *Search) !void {
         const io = search.collector.io;
+        const quiet = search.multicast == null or
+            search.opened.untilNow(io, .awake).nanoseconds >= multicast_patience.nanoseconds;
+        if (quiet and !search.swept and try search.at(0) == null) {
+            try search.sweepOnce();
+        }
+
+        const multicast = if (search.multicast) |*joined| joined else {
+            return io.sleep(.fromMilliseconds(poll_milliseconds), .awake);
+        };
+
         const interval = if (search.announcements < quick_announcements)
             quick_interval
         else
@@ -234,12 +260,21 @@ pub const Search = struct {
         else
             true;
         if (due) {
-            search.multicast.send(search.announcement);
+            multicast.send(search.announcement);
             search.announced = .now(io, .awake);
             search.announcements +|= 1;
         }
 
-        try receiveOne(&search.multicast, &search.collector);
+        try receiveOne(multicast, &search.collector);
+    }
+
+    fn sweepOnce(search: *Search) !void {
+        const collector = &search.collector;
+        search.swept = true;
+
+        search.pause();
+        try sweep.run(collector.io, collector.arena, search.identity, collector);
+        try search.@"resume"();
     }
 
     pub fn at(search: *Search, index: usize) !?Found {
@@ -282,6 +317,12 @@ pub fn find(
             if (std.ascii.eqlIgnoreCase(device.alias, wanted)) {
                 return arena.dupe(Found, &.{device});
             }
+        }
+
+        // NOTE: others answering multicast says nothing about the one that is wanted.
+        const overdue = started.untilNow(io, .awake).nanoseconds >= wanted_patience.nanoseconds;
+        if (options.wanted != null and overdue and !search.swept) {
+            try search.sweepOnce();
         }
     }
 

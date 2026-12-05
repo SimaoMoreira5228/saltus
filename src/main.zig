@@ -506,6 +506,7 @@ fn describe(err: anyerror) []const u8 {
 test {
     _ = nearby;
     _ = @import("localsend/protocol.zig");
+    _ = @import("localsend/sweep.zig");
     _ = contacts;
     _ = tickets;
     _ = books;
