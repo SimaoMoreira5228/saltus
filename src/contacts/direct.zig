@@ -41,7 +41,7 @@ pub fn send(
     const channel = try open(io, arena, endpoint, key, .sender);
     defer channel.close();
 
-    try deliver(arena, channel, source, contact.name, meter);
+    try deliver(arena, channel, source, contact.name, .content_defined, meter);
 }
 
 // SECURITY: the token is all a ticket asks for; whoever shows it first is the one who is served.
@@ -61,7 +61,7 @@ pub fn serve(
     const channel = try open(io, arena, endpoint, key, .sender);
     defer channel.close();
 
-    try deliver(arena, channel, source, "the other side", meter);
+    try deliver(arena, channel, source, "the other side", .fixed, meter);
 }
 
 fn admit(endpoint: *iroh.Endpoint, token: tickets.Token, key: *keys.Key) !void {
@@ -100,6 +100,7 @@ fn deliver(
     channel: *Channel,
     source: sending.Source,
     receiver: []const u8,
+    chunking: chunks.Chunking,
     meter: *Meter,
 ) !void {
     var inputs: []bale.bale_input = &.{};
@@ -133,7 +134,7 @@ fn deliver(
     }
 
     if (inputs.len != 0) {
-        try chunks.send(arena, channel, inputs, meter);
+        try chunks.send(arena, channel, inputs, chunking, meter);
     }
 }
 

@@ -16,13 +16,21 @@ const max_want = 64 * 1024 * 1024;
 const max_chunk = 8 * 1024 * 1024;
 const stale_state_seconds = 7 * std.time.s_per_day;
 
+// NOTE: content-defined cuts survive inserted bytes, so they pay off when the receiver is likely to
+// hold an earlier version. They hash at about half the speed of fixed ones.
+pub const Chunking = enum(u32) {
+    fixed = bale.BALE_CHUNKING_FIXED,
+    content_defined = bale.BALE_CHUNKING_CONTENT_DEFINED,
+};
+
 pub fn send(
     arena: std.mem.Allocator,
     channel: *Channel,
     inputs: []const bale.bale_input,
+    chunking: Chunking,
     meter: *Meter,
 ) !void {
-    const source = try scan(channel.route, inputs, meter);
+    const source = try scan(channel.route, inputs, chunking, meter);
     defer bale.bale_source_destroy(source);
 
     const manifest = bale.bale_source_get_manifest(source);
@@ -103,9 +111,11 @@ pub fn list(
 fn scan(
     route: @FieldType(Channel, "route"),
     inputs: []const bale.bale_input,
+    chunking: Chunking,
     meter: *Meter,
 ) !?*bale.bale_source {
     var options = std.mem.zeroes(bale.bale_transfer_options);
+    options.chunking = @backingInt(chunking);
     switch (route) {
         .direct => {
             options.codec = bale.BALE_CODEC_LZ4;
@@ -363,7 +373,7 @@ test "a manifest may not exceed what was offered" {
     }};
     const offered = try list(inputs, &.{"a.txt"});
     var meter: Meter = try .init(std.testing.io);
-    const source = try scan(.direct, inputs, &meter);
+    const source = try scan(.direct, inputs, .fixed, &meter);
     defer bale.bale_source_destroy(source);
     const encoded = bale.bale_source_get_manifest(source);
     const manifest = encoded.data[0..encoded.size];

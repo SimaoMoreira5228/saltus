@@ -2,6 +2,7 @@
 
 import filecmp
 import os
+import re
 import subprocess
 
 from harness import TIMEOUT, Terminal
@@ -104,7 +105,7 @@ def receive_unattended(clients, root, saltus, source):
         assert (sending.returncode == 0) == taken, errors
         assert (output / source.name).exists() == taken, errors
 
-    inbox = saltus("laptop", "inbox", "--no-relay", "-o", str(output))
+    inbox = saltus("laptop", "inbox", "--no-relay", "--replace", "-o", str(output))
     try:
         deliver(taken=False)
 
@@ -124,12 +125,29 @@ def receive_unattended(clients, root, saltus, source):
         assert second.returncode and "already" in errors, errors
 
         (output / source.name).unlink()
+        grown = root / "grown.bin"
+        original = os.urandom(8 * 1024 * 1024)
+        configure("allow", "desk")
+        for data in (original, b"inserted in front" + original):
+            grown.write_bytes(data)
+            sending = saltus("desk", "send", "--to", "laptop", "--no-relay", str(grown))
+            try:
+                _, errors = sending.communicate(timeout=TIMEOUT)
+            finally:
+                sending.kill()
+            assert sending.returncode == 0, errors
+            assert filecmp.cmp(grown, output / grown.name, shallow=False)
+
         configure("rm", "desk")
         deliver(taken=False)
         assert inbox.poll() is None
     finally:
         inbox.kill()
-        inbox.communicate()
+        _, log = inbox.communicate()
+
+    # Fixed chunks would all have shifted, leaving nothing of the first send to reuse.
+    reused = re.findall(r"received \S+, ([\d.]+)MiB already here", log)
+    assert reused and float(reused[-1]) > 3, log
 
 
 def send_by_ticket(clients, root):

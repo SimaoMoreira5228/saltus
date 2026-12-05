@@ -109,7 +109,7 @@ pub fn run(
         const offer: sessions.Offer = .{ .bale = try chunks.list(inputs, names) };
         const channel: *Channel = try .offer(io, session, offer, options.relay, options.iroh);
         defer channel.close();
-        return chunks.send(session.arena, channel, inputs, meter);
+        return chunks.send(session.arena, channel, inputs, .fixed, meter);
     }
 
     if (entries.len == 1 and first.kind == .file) {
