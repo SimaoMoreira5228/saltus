@@ -99,7 +99,7 @@ pub const Meter = struct {
             try writer.print("  ETA {d}:{d:0>2}", .{ seconds / 60, seconds % 60 });
         }
         if (meter.route) |route| {
-            try writer.print("  {t}", .{route});
+            try writer.print("  {s}", .{route.label()});
         }
     }
 };

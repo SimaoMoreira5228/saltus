@@ -1,5 +1,6 @@
 const std = @import("std");
 
+const iroh = @import("../wormhole/iroh.zig");
 const keys = @import("../wormhole/keys.zig");
 const records = @import("../wormhole/records.zig");
 const sessions = @import("../wormhole/session.zig");
@@ -10,7 +11,7 @@ const Session = sessions.Session;
 
 pub const Channel = struct {
     io: Io,
-    stream: Io.net.Stream,
+    link: transit.Link,
     route: transit.Route,
     reader: Io.net.Stream.Reader,
     writer: Io.net.Stream.Writer,
@@ -23,13 +24,22 @@ pub const Channel = struct {
         session: *Session,
         offered: sessions.Offer,
         relay: ?transit.Endpoint,
+        prepared: *?*iroh.Endpoint,
     ) !*Channel {
+        // NOTE: taken from `prepared`, so whoever opened it only closes it if nobody took it.
+        var endpoint: ?*iroh.Endpoint = null;
+        if (session.peer_takes_iroh) {
+            endpoint = prepared.*;
+            prepared.* = null;
+        }
+
         var route: transit.Transit = try .open(
             io,
             session.arena,
             .sender,
             session.transitKey(),
             relay,
+            endpoint,
         );
         defer route.close(io);
 
@@ -61,12 +71,18 @@ pub const Channel = struct {
         peer: transit.Info,
         relay: ?transit.Endpoint,
     ) !*Channel {
+        const endpoint = if (session.peer_takes_iroh)
+            transit.openIroh(session.arena, relay)
+        else
+            null;
+
         var route: transit.Transit = try .open(
             io,
             session.arena,
             .receiver,
             session.transitKey(),
             relay,
+            endpoint,
         );
         defer route.close(io);
 
@@ -78,11 +94,11 @@ pub const Channel = struct {
     }
 
     pub fn close(channel: *Channel) void {
-        channel.stream.close(channel.io);
+        channel.link.close(channel.io);
     }
 
     fn init(io: Io, session: *Session, link: transit.Link, role: transit.Role) !*Channel {
-        errdefer link.stream.close(io);
+        errdefer link.close(io);
 
         const arena = session.arena;
         const key = session.transitKey();
@@ -91,22 +107,29 @@ pub const Channel = struct {
 
         const channel = try arena.create(Channel);
         channel.io = io;
-        channel.stream = link.stream;
+        channel.link = link;
         channel.route = link.route;
-        channel.reader = link.stream.reader(io, &channel.read_buffer);
-        channel.writer = link.stream.writer(io, &.{});
+
+        const reader: *Io.Reader, const writer: *Io.Writer = switch (link.transport) {
+            .tcp => |stream| ends: {
+                channel.reader = stream.reader(io, &channel.read_buffer);
+                channel.writer = stream.writer(io, &.{});
+                break :ends .{ &channel.reader.interface, &channel.writer.interface };
+            },
+            .iroh => |endpoint| .{ &endpoint.reader, &endpoint.writer },
+        };
         channel.incoming = try .init(
             arena,
-            &channel.reader.interface,
+            reader,
             if (role == .sender) receiver_key else sender_key,
         );
         channel.outgoing = try .init(
             arena,
-            &channel.writer.interface,
+            writer,
             if (role == .sender) sender_key else receiver_key,
         );
 
-        std.log.info("connected: {t}", .{link.route});
+        std.log.info("connected: {s}", .{link.route.label()});
         return channel;
     }
 };

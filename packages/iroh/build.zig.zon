@@ -1,0 +1,15 @@
+.{
+    .name = .saltus_iroh,
+    .fingerprint = 0x99dd45c6c11cabc5,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "Cargo.toml",
+        "Cargo.lock",
+        "saltus_iroh.h",
+        "src",
+    },
+}

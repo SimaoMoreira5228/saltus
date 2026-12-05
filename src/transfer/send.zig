@@ -2,6 +2,7 @@ const std = @import("std");
 
 const bale = @import("bale");
 
+const iroh = @import("../wormhole/iroh.zig");
 const sessions = @import("../wormhole/session.zig");
 const transit = @import("../wormhole/transit.zig");
 const Channel = @import("channel.zig").Channel;
@@ -70,6 +71,7 @@ pub const Source = union(enum) {
 
 pub const Options = struct {
     relay: ?transit.Endpoint,
+    iroh: *?*iroh.Endpoint,
     temporary_directory: []const u8,
 };
 
@@ -101,7 +103,7 @@ pub fn run(
         }
 
         const offer: sessions.Offer = .{ .bale = try chunks.list(inputs, names) };
-        const channel: *Channel = try .offer(io, session, offer, options.relay);
+        const channel: *Channel = try .offer(io, session, offer, options.relay, options.iroh);
         defer channel.close();
         return chunks.send(session.arena, channel, inputs, meter);
     }
@@ -110,7 +112,7 @@ pub fn run(
         const offer: sessions.Offer = .{
             .file = .{ .filename = first.name, .filesize = first.size },
         };
-        const channel: *Channel = try .offer(io, session, offer, options.relay);
+        const channel: *Channel = try .offer(io, session, offer, options.relay, options.iroh);
         defer channel.close();
         return stream(io, channel, first.path, first.size, meter);
     }
@@ -140,7 +142,7 @@ pub fn run(
             .numfiles = zip.files,
         },
     };
-    const channel: *Channel = try .offer(io, session, offer, options.relay);
+    const channel: *Channel = try .offer(io, session, offer, options.relay, options.iroh);
     defer channel.close();
     try stream(io, channel, zip.zip_path, zip.zip_size, meter);
 }

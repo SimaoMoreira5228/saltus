@@ -1,6 +1,7 @@
 const std = @import("std");
 
 const interfaces = @import("interfaces.zig");
+const iroh = @import("iroh.zig");
 const keys = @import("keys.zig");
 
 const Io = std.Io;
@@ -17,7 +18,21 @@ const connect_timeout: Io.Duration = .fromSeconds(30);
 
 pub const Role = enum { sender, receiver };
 
-pub const Route = enum { direct, relay };
+pub const Route = enum {
+    direct,
+    relay,
+    iroh,
+    iroh_relay,
+
+    pub fn label(route: Route) []const u8 {
+        return switch (route) {
+            .direct => "direct",
+            .relay => "relay",
+            .iroh => "iroh",
+            .iroh_relay => "iroh relay",
+        };
+    }
+};
 
 pub const Ability = struct {
     type: []const u8,
@@ -34,6 +49,7 @@ pub const Hint = struct {
 pub const Info = struct {
     @"abilities-v1": []const Ability = &.{},
     @"hints-v1": []const Hint = &.{},
+    @"saltus-iroh": ?[]const u8 = null,
 };
 
 pub const Endpoint = struct {
@@ -53,8 +69,18 @@ pub const Endpoint = struct {
 };
 
 pub const Link = struct {
-    stream: Stream,
+    transport: union(enum) {
+        tcp: Stream,
+        iroh: *iroh.Endpoint,
+    },
     route: Route,
+
+    pub fn close(link: Link, io: Io) void {
+        switch (link.transport) {
+            .tcp => |stream| stream.close(io),
+            .iroh => |endpoint| endpoint.close(),
+        }
+    }
 };
 
 const Candidate = struct {
@@ -167,6 +193,7 @@ pub const Transit = struct {
     handshake: Handshake,
     server: Io.net.Server,
     server6: ?Io.net.Server,
+    iroh: ?*iroh.Endpoint,
     relay: ?Endpoint,
     info: Info,
 
@@ -176,6 +203,7 @@ pub const Transit = struct {
         role: Role,
         key: keys.Key,
         relay: ?Endpoint,
+        prepared: ?*iroh.Endpoint,
     ) !Transit {
         const any: IpAddress = .{ .ip4 = .unspecified(0) };
         var server = try any.listen(io, .{});
@@ -224,13 +252,33 @@ pub const Transit = struct {
             .{ .type = "direct-tcp-v1" },
             .{ .type = "relay-v1" },
         });
-        return .{
+        var transit: Transit = .{
             .handshake = .init(io, role, key),
             .server = server,
             .server6 = server6,
+            .iroh = prepared,
             .relay = relay,
             .info = .{ .@"abilities-v1" = abilities, .@"hints-v1" = hints.items },
         };
+        // NOTE: only the sender is dialled, so the receiver has no address to wait for.
+        if (role == .sender) {
+            transit.advertiseIroh(arena) catch |err| {
+                std.log.warn("iroh is unavailable: {t}", .{err});
+            };
+        }
+        return transit;
+    }
+
+    // SECURITY: the address, and the key in it, only travel inside the encrypted mailbox.
+    fn advertiseIroh(transit: *Transit, arena: std.mem.Allocator) !void {
+        const endpoint = transit.iroh orelse return;
+        errdefer {
+            endpoint.close();
+            transit.iroh = null;
+        }
+
+        const buffer = try arena.alloc(u8, iroh.max_address);
+        transit.info.@"saltus-iroh" = try endpoint.address(buffer);
     }
 
     pub fn close(transit: *Transit, io: Io) void {
@@ -238,19 +286,34 @@ pub const Transit = struct {
         if (transit.server6) |*server6| {
             server6.deinit(io);
         }
+        if (transit.iroh) |endpoint| {
+            endpoint.close();
+        }
     }
 
     pub fn connect(transit: *Transit, io: Io, peer: Info) !Link {
         var candidates: [max_candidates]Candidate = undefined;
         const count = transit.collectCandidates(peer, &candidates);
 
-        var results: [max_candidates + families * acceptors + 1]Outcome = undefined;
+        var results: [max_candidates + families * acceptors + 2]Outcome = undefined;
         var select: Io.Select(Outcome) = .init(io, &results);
         defer while (select.cancel()) |outcome| {
             discard(io, outcome);
         };
 
-        var has_direct = false;
+        // NOTE: runs before the cancel above, which cannot reach a task blocked inside iroh.
+        var iroh_won = false;
+        defer if (transit.iroh) |endpoint| {
+            if (!iroh_won) {
+                endpoint.cancel();
+            }
+        };
+
+        const iroh_peer = peer.@"saltus-iroh";
+        const knows_peer = transit.handshake.role == .sender or iroh_peer != null;
+        const tries_iroh = transit.iroh != null and knows_peer;
+
+        var has_direct = tries_iroh;
         for (candidates[0..count]) |candidate| {
             has_direct = has_direct or candidate.route == .direct;
         }
@@ -266,18 +329,29 @@ pub const Transit = struct {
                 try select.concurrent(.attempt, accept, .{ io, &transit.handshake, server6 });
             }
         }
+        if (tries_iroh) {
+            try select.concurrent(.attempt, meet, .{
+                &transit.handshake,
+                transit.iroh.?,
+                iroh_peer,
+            });
+        }
         try select.concurrent(.timeout, Io.sleep, .{ io, connect_timeout, .awake });
 
         while (true) {
             switch (try select.await()) {
                 .attempt => |attempt| {
                     const link = attempt catch continue;
-                    errdefer link.stream.close(io);
+                    errdefer if (link.transport == .tcp) {
+                        link.close(io);
+                    };
 
                     if (transit.handshake.role == .sender) {
-                        var buffer: [8]u8 = undefined;
-                        var writer = link.stream.writer(io, &buffer);
-                        try Handshake.send(&writer.interface, "go\n");
+                        try sendGo(io, link);
+                    }
+                    if (link.transport == .iroh) {
+                        iroh_won = true;
+                        transit.iroh = null;
                     }
                     return link;
                 },
@@ -335,6 +409,52 @@ pub const Transit = struct {
     }
 };
 
+// SECURITY: `--no-relay` or a relay of one's own means no third-party relay for iroh either.
+pub fn openIroh(arena: std.mem.Allocator, relay: ?Endpoint) ?*iroh.Endpoint {
+    if (!iroh.enabled) {
+        return null;
+    }
+
+    const public = Endpoint.parse(public_relay) catch unreachable;
+    const uses_public = if (relay) |own|
+        own.port == public.port and std.mem.eql(u8, own.host, public.host)
+    else
+        false;
+    return iroh.Endpoint.open(arena, uses_public) catch |err| {
+        std.log.warn("iroh is unavailable: {t}", .{err});
+        return null;
+    };
+}
+
+fn sendGo(io: Io, link: Link) !void {
+    switch (link.transport) {
+        .tcp => |stream| {
+            var buffer: [8]u8 = undefined;
+            var writer = stream.writer(io, &buffer);
+            try Handshake.send(&writer.interface, "go\n");
+        },
+        .iroh => |endpoint| try Handshake.send(&endpoint.writer, "go\n"),
+    }
+}
+
+// NOTE: only the receiver dials, as one QUIC connection already punches from both ends.
+fn meet(
+    handshake: *const Handshake,
+    endpoint: *iroh.Endpoint,
+    peer: ?[]const u8,
+) anyerror!Link {
+    switch (handshake.role) {
+        .sender => try endpoint.accept(),
+        .receiver => try endpoint.connect(peer.?),
+    }
+    try handshake.exchange(&endpoint.writer, &endpoint.reader, .direct);
+
+    return .{
+        .transport = .{ .iroh = endpoint },
+        .route = if (endpoint.relayed()) .iroh_relay else .iroh,
+    };
+}
+
 fn hostname(arena: std.mem.Allocator, address: interfaces.Address) ![]const u8 {
     switch (address) {
         .ip4 => |bytes| return std.fmt.allocPrint(arena, "{d}.{d}.{d}.{d}", .{
@@ -365,7 +485,7 @@ fn dial(io: Io, handshake: *const Handshake, candidate: Candidate, delay: Io.Dur
     errdefer stream.close(io);
 
     try handshake.perform(io, stream, candidate.route);
-    return .{ .stream = stream, .route = candidate.route };
+    return .{ .transport = .{ .tcp = stream }, .route = candidate.route };
 }
 
 fn accept(io: Io, handshake: *const Handshake, server: *Io.net.Server) anyerror!Link {
@@ -378,7 +498,7 @@ fn accept(io: Io, handshake: *const Handshake, server: *Io.net.Server) anyerror!
             }
             continue;
         };
-        return .{ .stream = stream, .route = .direct };
+        return .{ .transport = .{ .tcp = stream }, .route = .direct };
     }
 }
 
@@ -386,7 +506,10 @@ fn discard(io: Io, outcome: Outcome) void {
     switch (outcome) {
         .attempt => |attempt| {
             const link = attempt catch return;
-            link.stream.close(io);
+            // NOTE: an iroh endpoint stays with `Transit`, which closes it.
+            if (link.transport == .tcp) {
+                link.close(io);
+            }
         },
         .timeout => {},
     }
@@ -410,9 +533,9 @@ test "peers meet directly over IPv6" {
     defer arena.deinit();
     const io = std.testing.io;
 
-    var sender: Transit = try .open(io, arena.allocator(), .sender, @splat(5), null);
+    var sender: Transit = try .open(io, arena.allocator(), .sender, @splat(5), null, null);
     defer sender.close(io);
-    var receiver: Transit = try .open(io, arena.allocator(), .receiver, @splat(5), null);
+    var receiver: Transit = try .open(io, arena.allocator(), .receiver, @splat(5), null, null);
     defer receiver.close(io);
     const server6 = sender.server6 orelse return error.SkipZigTest;
 
@@ -423,9 +546,40 @@ test "peers meet directly over IPv6" {
         .port = server6.socket.address.getPort(),
     }};
     const dialled = try receiver.connect(io, .{ .@"hints-v1" = hints });
-    defer dialled.stream.close(io);
+    defer dialled.close(io);
 
     const accepted = try accepting.await(io);
-    defer accepted.stream.close(io);
+    defer accepted.close(io);
     try std.testing.expectEqual(.direct, accepted.route);
+}
+
+test "peers meet over iroh when nothing else is offered" {
+    if (!iroh.enabled) {
+        return error.SkipZigTest;
+    }
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const io = std.testing.io;
+
+    var sender: Transit = try .open(io, arena.allocator(), .sender, @splat(6), null, openIroh(arena.allocator(), null));
+    defer sender.close(io);
+    var receiver: Transit = try .open(io, arena.allocator(), .receiver, @splat(6), null, openIroh(arena.allocator(), null));
+    defer receiver.close(io);
+    const to_sender: Info = .{ .@"saltus-iroh" = sender.info.@"saltus-iroh".? };
+
+    var accepting = try io.concurrent(Transit.connect, .{ &sender, io, Info{} });
+    const dialled = try receiver.connect(io, to_sender);
+    const accepted = try accepting.await(io);
+    try std.testing.expectEqual(.iroh, accepted.route);
+
+    try accepted.transport.iroh.writer.writeAll("over iroh");
+    try accepted.transport.iroh.writer.flush();
+    var received: [9]u8 = undefined;
+    try dialled.transport.iroh.reader.readSliceAll(&received);
+    try std.testing.expectEqualStrings("over iroh", &received);
+
+    var closing = try io.concurrent(Link.close, .{ accepted, io });
+    dialled.close(io);
+    closing.await(io);
 }

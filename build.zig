@@ -3,6 +3,7 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const iroh = b.option(bool, "iroh", "Hole-punched transfers; needs cargo (default: true)") orelse true;
 
     const bale = b.dependency("bale", .{
         .target = target,
@@ -19,6 +20,7 @@ pub fn build(b: *std.Build) void {
     addQrCode(b, module, target, optimize);
     addMbedtls(b, module, target, optimize);
     addMulticast(b, module, target);
+    addIroh(b, module, target, optimize, iroh);
 
     const executable = b.addExecutable(.{ .name = "saltus", .root_module = module });
     b.installArtifact(executable);
@@ -65,6 +67,27 @@ fn addMbedtls(
     declarations.addIncludePath(library.getEmittedIncludeTree());
     module.addImport("mbedtls", declarations.createModule());
     module.linkLibrary(library);
+}
+
+fn addIroh(
+    b: *std.Build,
+    module: *std.Build.Module,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.Optimize,
+    enabled: bool,
+) void {
+    const options = b.addOptions();
+    options.addOption(bool, "iroh", enabled);
+    module.addImport("build_options", options.createModule());
+    if (!enabled) {
+        return;
+    }
+
+    const dependency = b.lazyDependency("saltus_iroh", .{
+        .target = target,
+        .optimize = optimize,
+    }) orelse return;
+    module.addImport("iroh", dependency.module("iroh"));
 }
 
 fn addMulticast(

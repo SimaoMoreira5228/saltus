@@ -213,6 +213,12 @@ fn send(
     else
         try .fromPaths(io, arena, options.operands);
 
+    // NOTE: opened this early so that its relay is usually ready by the time anyone answers.
+    var iroh_endpoint = if (options.text == null) transit.openIroh(arena, relay) else null;
+    defer if (iroh_endpoint) |endpoint| {
+        endpoint.close();
+    };
+
     var session: sessions.Session = undefined;
     try session.create(io, arena, options.mailbox, codes.default_word_count);
     defer session.close();
@@ -249,6 +255,7 @@ fn send(
 
     const sending_options: sending.Options = .{
         .relay = relay,
+        .iroh = &iroh_endpoint,
         .temporary_directory = temporaryDirectory(environment),
     };
     try sending.run(io, &session, source, sending_options, &meter);
@@ -420,6 +427,7 @@ test {
     _ = codes;
     _ = sessions;
     _ = transit;
+    _ = @import("wormhole/iroh.zig");
     _ = @import("wormhole/interfaces.zig");
     _ = @import("transfer/message.zig");
     _ = keys;

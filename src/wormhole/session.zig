@@ -1,6 +1,7 @@
 const std = @import("std");
 
 const codes = @import("code.zig");
+const iroh = @import("iroh.zig");
 const keys = @import("keys.zig");
 const mailboxes = @import("mailbox.zig");
 const Spake2 = @import("spake2.zig").Spake2;
@@ -10,6 +11,7 @@ pub const app_id = "lothar.com/wormhole/text-or-file-xfer";
 pub const public_mailbox = "ws://relay.magic-wormhole.io:4000/v1";
 
 const chunks_payload = "bale-chunks-v1";
+const iroh_transport = "iroh";
 
 pub const FileOffer = struct {
     filename: []const u8,
@@ -46,6 +48,7 @@ const Version = struct {
     app_versions: struct {
         saltus: ?u32 = null,
         payload: []const []const u8 = &.{},
+        transports: []const []const u8 = &.{},
     } = .{},
 
     fn takesChunks(version: Version) bool {
@@ -53,8 +56,16 @@ const Version = struct {
             return false;
         }
 
-        for (version.app_versions.payload) |payload| {
-            if (std.mem.eql(u8, payload, chunks_payload)) {
+        return listed(version.app_versions.payload, chunks_payload);
+    }
+
+    fn takesIroh(version: Version) bool {
+        return iroh.enabled and listed(version.app_versions.transports, iroh_transport);
+    }
+
+    fn listed(names: []const []const u8, wanted: []const u8) bool {
+        for (names) |name| {
+            if (std.mem.eql(u8, name, wanted)) {
                 return true;
             }
         }
@@ -81,6 +92,7 @@ pub const Session = struct {
     received: u32,
     mood: mailboxes.Mood,
     peer_takes_chunks: bool,
+    peer_takes_iroh: bool,
 
     // NOTE: `session` must not move until `close`, for `create` and `join` alike.
     pub fn create(
@@ -134,6 +146,7 @@ pub const Session = struct {
             .app_versions = .{
                 .saltus = 1,
                 .payload = &.{chunks_payload},
+                .transports = if (iroh.enabled) &.{iroh_transport} else &.{},
             },
         };
         const advertised = try std.json.Stringify.valueAlloc(session.arena, ours, .{});
@@ -146,7 +159,9 @@ pub const Session = struct {
             }
             return err;
         };
-        session.peer_takes_chunks = (try session.parse(Version, theirs_version)).takesChunks();
+        const version = try session.parse(Version, theirs_version);
+        session.peer_takes_chunks = version.takesChunks();
+        session.peer_takes_iroh = version.takesIroh();
     }
 
     pub fn send(session: *Session, message: anytype) !void {
@@ -202,6 +217,7 @@ pub const Session = struct {
         session.received = 0;
         session.mood = .errory;
         session.peer_takes_chunks = false;
+        session.peer_takes_iroh = false;
         try session.mailbox.connect(io, arena, url, app_id);
     }
 

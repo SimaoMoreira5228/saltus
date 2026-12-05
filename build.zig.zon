@@ -15,6 +15,10 @@
         .mbedtls = .{
             .path = "packages/mbedtls",
         },
+        .saltus_iroh = .{
+            .path = "packages/iroh",
+            .lazy = true,
+        },
     },
     .paths = .{
         "build.zig",

@@ -112,7 +112,7 @@ fn scan(
             // NOTE: level zero selects bale's default, which is the far slower LZ4HC.
             options.level = 1;
         },
-        .relay => options.codec = bale.BALE_CODEC_ZSTD,
+        .relay, .iroh, .iroh_relay => options.codec = bale.BALE_CODEC_ZSTD,
     }
 
     var failure: bale.bale_error = undefined;

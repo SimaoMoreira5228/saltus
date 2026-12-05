@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     strategy:
@@ -16,28 +20,42 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: mlugg/setup-zig@v2
+      - uses: mlugg/setup-zig@v2.2.1
         with:
           version: 0.17.1
 
       - uses: seanmiddleditch/gha-setup-ninja@v6
 
-      - run: zig fmt --check build.zig src packages/mbedtls/build.zig
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      # NOTE: Rust on Windows is MSVC, so building the GNU target goes through cargo-zigbuild.
+      - if: runner.os == 'Windows'
+        run: |
+          rustup target add x86_64-pc-windows-gnu
+          cargo install --locked cargo-zigbuild
+
+      - run: zig fmt --check build.zig src packages/mbedtls/build.zig packages/iroh/build.zig
+
+      - run: cargo fmt --check --manifest-path packages/iroh/Cargo.toml
+
+      - run: cargo clippy --locked --manifest-path packages/iroh/Cargo.toml -- -D warnings
 
       - run: zig build test --summary all
 
   interop:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: mlugg/setup-zig@v2
+      - uses: mlugg/setup-zig@v2.2.1
         with:
           version: 0.17.1
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
 
@@ -46,6 +64,8 @@ jobs:
           magic-wormhole==0.24.0
           magic-wormhole-mailbox-server
           magic-wormhole-transit-relay
+
+      - uses: dtolnay/rust-toolchain@stable
 
       - run: zig build
 
@@ -57,18 +77,33 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target:
-          - x86_64-linux-musl
-          - aarch64-linux-musl
-          - x86_64-windows-gnu
-          - x86_64-freebsd
-          - aarch64-freebsd
+        include:
+          - target: x86_64-linux-musl
+            rust: x86_64-unknown-linux-musl
+          - target: aarch64-linux-musl
+            rust: aarch64-unknown-linux-musl
+          - target: x86_64-windows-gnu
+            rust: x86_64-pc-windows-gnu
+          - target: aarch64-windows-gnu
+            rust: aarch64-pc-windows-gnullvm
+          - target: x86_64-freebsd
+            rust: x86_64-unknown-freebsd
+          - target: aarch64-freebsd
+            rust: aarch64-unknown-freebsd
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: mlugg/setup-zig@v2
+      - uses: mlugg/setup-zig@v2.2.1
         with:
           version: 0.17.1
 
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust }}
+
+      - run: cargo install --locked cargo-zigbuild
+
       - run: zig build -Doptimize=fast -Dtarget=${{ matrix.target }}
+
+      - run: zig build -Doptimize=fast -Dtarget=${{ matrix.target }} -Diroh=false
