@@ -62,8 +62,15 @@ pub const Client = struct {
         return writer;
     }
 
+    // NOTE: HTTP parsing turns a canceled read into a generic failure, which callers must not see.
     pub fn finish(client: *Client) !Response {
         errdefer client.close();
+        return client.exchange() catch |err| {
+            return if (client.connection.canceled) error.Canceled else err;
+        };
+    }
+
+    fn exchange(client: *Client) !Response {
         try client.connection.writer.flush();
 
         var http: std.http.Reader = .{

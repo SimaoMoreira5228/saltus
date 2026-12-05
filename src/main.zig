@@ -5,6 +5,7 @@ const chunks = @import("transfer/chunks.zig");
 const code_prompt = @import("code_prompt.zig");
 const Console = @import("console.zig").Console;
 const nearby = @import("nearby.zig");
+const race = @import("race.zig");
 const qr_code = @import("qr_code.zig");
 const Meter = @import("transfer/meter.zig").Meter;
 const receiving = @import("transfer/receive.zig");
@@ -18,7 +19,7 @@ const Io = std.Io;
 
 const usage =
     \\usage:
-    \\  saltus send <files or folders>
+    \\  saltus send <files or folders>          code, or pick a nearby device
     \\  saltus send --text <message>
     \\  saltus send --to <name|ip[:port]> <files or folders | --text message>
     \\  saltus receive [code]
@@ -26,6 +27,7 @@ const usage =
     \\  saltus nearby
     \\
     \\options:
+    \\  --code                  wormhole code only, without looking for nearby devices
     \\  --name <name>           how nearby devices see this one (default: host name)
     \\  -o, --output <dir>      where received files go (default: current directory)
     \\  -y, --yes               accept the offer without asking
@@ -46,6 +48,7 @@ const Options = struct {
     to: ?[]const u8 = null,
     name: ?[]const u8 = null,
     nearby: bool = false,
+    code_only: bool = false,
     output: []const u8 = ".",
     yes: bool = false,
     replace: bool = false,
@@ -80,6 +83,8 @@ const Options = struct {
                 options.to = try value(args, &i);
             } else if (is(arg, "--name")) {
                 options.name = try value(args, &i);
+            } else if (is(arg, "--code")) {
+                options.code_only = true;
             } else if (is(arg, "--nearby")) {
                 options.nearby = true;
             } else if (is(arg, "--text")) {
@@ -105,6 +110,9 @@ const Options = struct {
             return error.Usage;
         }
         if (options.command == .nearby and (has_text or has_path)) {
+            return error.Usage;
+        }
+        if (options.code_only and (options.command != .send or options.to != null)) {
             return error.Usage;
         }
         if (options.to != null and options.command != .send) {
@@ -158,7 +166,7 @@ pub fn main(init: std.process.Init) !u8 {
                 .environment = init.environ_map,
             }, target, content(options))
         else
-            send(console, arena, options, temporaryDirectory(init.environ_map)),
+            send(console, arena, options, init.environ_map),
         .receive => if (options.nearby)
             nearby.receive(console, arena, .{
                 .name = options.name,
@@ -194,7 +202,7 @@ fn send(
     console: Console,
     arena: std.mem.Allocator,
     options: Options,
-    temporary_directory: []const u8,
+    environment: *const std.process.Environ.Map,
 ) !void {
     const io = console.io;
     const relay = if (options.relay) |text| try transit.Endpoint.parse(text) else null;
@@ -211,15 +219,36 @@ fn send(
     try qr_code.print(io, console.output, uri);
     try console.say("code: {s}", .{session.code});
     try console.say("on the other side: saltus receive {s}", .{session.code});
-    try session.establish();
+    // NOTE: a nearby device has no verifier to compare, so `--verify` keeps to the code.
+    const picks_nearby = !options.code_only and !options.verify and
+        try Io.File.stdin().isTty(io) and try Io.File.stdout().isTty(io);
+    var meter: Meter = try .init(io);
+    if (picks_nearby) {
+        const own = try nearby.alias(arena, .{
+            .name = options.name,
+            .environment = environment,
+        });
+        var winner = try race.run(console, arena, &session, own, content(options));
+        switch (winner) {
+            .code => {},
+            .nearby => |*proposal| {
+                defer proposal.close();
+                session.abandon();
+                try proposal.upload(&meter);
+                std.log.info("sent", .{});
+                return;
+            },
+        }
+    } else {
+        try session.establish();
+    }
     if (options.verify) {
         try compareVerifiers(console, &session);
     }
 
-    var meter: Meter = try .init(io);
     const sending_options: sending.Options = .{
         .relay = relay,
-        .temporary_directory = temporary_directory,
+        .temporary_directory = temporaryDirectory(environment),
     };
     try sending.run(io, &session, source, sending_options, &meter);
 
@@ -369,6 +398,7 @@ fn describe(err: anyerror) []const u8 {
 
 test {
     _ = nearby;
+    _ = race;
     _ = receiving;
     _ = sending;
     _ = chunks;

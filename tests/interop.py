@@ -7,8 +7,12 @@ Needs magic-wormhole, magic-wormhole-mailbox-server and magic-wormhole-transit-r
 import argparse
 import filecmp
 import os
+import pty
 import random
+import re
+import select
 import shutil
+import signal
 import socket
 import subprocess
 import tempfile
@@ -238,6 +242,94 @@ def reject_wrong_code(clients, receiver, output):
     assert "secret" not in received.stdout, received.stdout
 
 
+class Terminal:
+    """A saltus send on a terminal, which is where it offers nearby devices."""
+
+    def __init__(self, command):
+        self.process_id, self.descriptor = pty.fork()
+        if self.process_id == 0:
+            os.execv(command[0], command)
+        self.text = ""
+        self.exited = False
+
+    def wait_for(self, pattern):
+        deadline = time.monotonic() + TIMEOUT
+        while time.monotonic() < deadline:
+            found = re.search(pattern, self.text)
+            if found:
+                return found
+            self.read()
+        raise AssertionError(f"never saw {pattern!r} in:\n{self.text}")
+
+    def type(self, text):
+        os.write(self.descriptor, text.encode())
+
+    def finish(self):
+        deadline = time.monotonic() + TIMEOUT
+        while time.monotonic() < deadline:
+            self.read()
+            process_id, status = os.waitpid(self.process_id, os.WNOHANG)
+            if process_id:
+                self.exited = True
+                return os.waitstatus_to_exitcode(status)
+        raise AssertionError(f"still running:\n{self.text}")
+
+    def kill(self):
+        if not self.exited:
+            os.kill(self.process_id, signal.SIGKILL)
+            os.waitpid(self.process_id, 0)
+        os.close(self.descriptor)
+
+    def read(self):
+        if not select.select([self.descriptor], [], [], 0.1)[0]:
+            return
+        try:
+            self.text += os.read(self.descriptor, 65536).decode(errors="replace")
+        except OSError:
+            time.sleep(0.1)
+
+
+def code_or_nearby(clients, root):
+    source = root / "raced.bin"
+    source.write_bytes(os.urandom(5000))
+    command = clients.send("saltus", None, str(source), text=False)
+
+    output = root / "code won"
+    output.mkdir()
+    sending = Terminal(command)
+    try:
+        code = sending.wait_for(r"code: (\S+)\r").group(1)
+        sending.wait_for("nearby device")
+        subprocess.run(
+            clients.receive("saltus", code, output),
+            capture_output=True,
+            check=True,
+            timeout=TIMEOUT,
+        )
+        assert sending.finish() == 0, sending.text
+    finally:
+        sending.kill()
+    assert filecmp.cmp(source, output / source.name, shallow=False)
+
+    output = root / "nearby won"
+    name = f"interop-{os.getpid()}"
+    receiving = subprocess.Popen(
+        [clients.saltus_command, "receive", "--nearby", "--yes", "--name", name, "-o", output],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    sending = Terminal(command)
+    try:
+        number = sending.wait_for(rf"\[(\d+)\] {name} ").group(1)
+        sending.type(f"{number}\n")
+        assert sending.finish() == 0, sending.text
+        assert receiving.wait(timeout=TIMEOUT) == 0
+    finally:
+        sending.kill()
+        receiving.kill()
+    assert filecmp.cmp(source, output / source.name, shallow=False)
+
+
 def make_inputs(root):
     big = root / "big file ç.bin"
     big.write_bytes(os.urandom(3 * 1024 * 1024 + 7))
@@ -290,6 +382,9 @@ def run_cases(clients, root):
 
     several_paths(clients, root)
     print("ok  several paths in one send")
+
+    code_or_nearby(clients, root)
+    print("ok  the code and a nearby device race to accept")
 
     compare_verifiers(clients, root)
     print("ok  verifiers match and can stop a transfer")

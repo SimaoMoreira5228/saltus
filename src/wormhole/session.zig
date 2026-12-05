@@ -175,6 +175,14 @@ pub const Session = struct {
         return message;
     }
 
+    // NOTE: closing the mailbox does not free the nameplate, which the server would keep claimed.
+    pub fn abandon(session: *Session) void {
+        session.mailbox.release(session.nameplate) catch |err| {
+            std.log.debug("could not release the nameplate: {t}", .{err});
+        };
+        session.mood = .lonely;
+    }
+
     pub fn verifier(session: *const Session) keys.Key {
         return keys.derive(session.key, "wormhole:verifier");
     }

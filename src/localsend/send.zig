@@ -30,78 +30,126 @@ pub fn run(
     content: Content,
     meter: *Meter,
 ) !void {
-    const items = switch (content) {
-        .text => |text| try textItem(arena, text),
-        .paths => |paths| try collect(io, arena, paths),
-    };
-
     const identity = try arena.create(tls.Identity);
     try identity.generate();
     defer identity.deinit();
 
-    var client = try connectTo(io, arena, identity, alias, target);
-    defer client.close();
-
-    var request: protocol.PrepareRequest = .{
-        .info = .ours(alias, &identity.fingerprint, protocol.port),
-        .files = .{},
-    };
-    var total: u64 = 0;
-    for (items, 0..) |item, i| {
-        const id = try std.fmt.allocPrint(arena, "{d}", .{i});
-        const is_text = content == .text;
-        try request.files.map.put(arena, id, .{
-            .id = id,
-            .fileName = item.name,
-            .size = item.size,
-            .fileType = if (is_text) "text/plain" else "application/octet-stream",
-            .preview = if (is_text) content.text else null,
-        });
-        total += item.size;
-    }
-
+    const client = try connectTo(io, arena, identity, alias, target);
     std.log.info("waiting for the other side to accept", .{});
-    const reply = try client.post(protocol.prepare_route, try protocol.stringify(arena, request));
-    switch (reply.status) {
-        .ok => {},
-        .no_content => return,
-        .forbidden => return error.Rejected,
-        .unauthorized => return error.PinRequired,
-        .conflict => return error.PeerBusy,
-        else => return error.PeerFailed,
-    }
-    const accepted = try protocol.parse(protocol.PrepareResponse, arena, reply.body);
-    errdefer cancel(&client, arena, accepted.sessionId);
-
-    meter.begin("sending", total, null);
-    errdefer meter.end();
-    var sent: u64 = 0;
-    for (items, 0..) |item, i| {
-        var id_buffer: [20]u8 = undefined;
-        const id = std.fmt.bufPrint(&id_buffer, "{d}", .{i}) catch unreachable;
-        const token = accepted.files.map.get(id) orelse continue;
-        const route = try std.fmt.allocPrint(
-            arena,
-            protocol.upload_route ++ "?sessionId={s}&fileId={s}&token={s}",
-            .{ accepted.sessionId, id, token },
-        );
-
-        const writer = try client.begin(route, item.size);
-        if (content == .text) {
-            try writer.writeAll(content.text);
-        } else {
-            try copy(io, item, writer, sent, meter);
-        }
-        const done = try client.finish();
-        if (done.status != .ok and done.status != .no_content) {
-            return error.PeerFailed;
-        }
-
-        sent += item.size;
-        meter.update(sent);
-    }
-    meter.end();
+    var proposal: Proposal = try .make(io, arena, client, alias, content);
+    defer proposal.close();
+    try proposal.upload(meter);
 }
+
+pub const Proposal = struct {
+    io: Io,
+    arena: std.mem.Allocator,
+    client: Client,
+    content: Content,
+    items: []const Item,
+    total: u64,
+    accepted: ?protocol.PrepareResponse,
+
+    // NOTE: takes ownership of `client`, and returns once the other side has answered.
+    pub fn make(
+        io: Io,
+        arena: std.mem.Allocator,
+        client: Client,
+        alias: []const u8,
+        content: Content,
+    ) !Proposal {
+        var proposal: Proposal = .{
+            .io = io,
+            .arena = arena,
+            .client = client,
+            .content = content,
+            .items = switch (content) {
+                .text => |text| try textItem(arena, text),
+                .paths => |paths| try collect(io, arena, paths),
+            },
+            .total = 0,
+            .accepted = null,
+        };
+        errdefer proposal.close();
+
+        var request: protocol.PrepareRequest = .{
+            .info = .ours(alias, &client.identity.fingerprint, protocol.port),
+            .files = .{},
+        };
+        for (proposal.items, 0..) |item, i| {
+            const id = try std.fmt.allocPrint(arena, "{d}", .{i});
+            try request.files.map.put(arena, id, .{
+                .id = id,
+                .fileName = item.name,
+                .size = item.size,
+                .fileType = if (content == .text) "text/plain" else "application/octet-stream",
+                .preview = if (content == .text) content.text else null,
+            });
+            proposal.total += item.size;
+        }
+
+        const body = try protocol.stringify(arena, request);
+        const reply = try proposal.client.post(protocol.prepare_route, body);
+        switch (reply.status) {
+            .ok => proposal.accepted = try protocol.parse(
+                protocol.PrepareResponse,
+                arena,
+                reply.body,
+            ),
+            .no_content => {},
+            .forbidden => return error.Rejected,
+            .unauthorized => return error.PinRequired,
+            .conflict => return error.PeerBusy,
+            else => return error.PeerFailed,
+        }
+
+        return proposal;
+    }
+
+    pub fn close(proposal: *Proposal) void {
+        proposal.client.close();
+    }
+
+    // NOTE: tells the other side that an accepted offer is not going to be sent.
+    pub fn withdraw(proposal: *Proposal) void {
+        const accepted = proposal.accepted orelse return;
+        cancel(&proposal.client, proposal.arena, accepted.sessionId);
+    }
+
+    pub fn upload(proposal: *Proposal, meter: *Meter) !void {
+        const accepted = proposal.accepted orelse return;
+        errdefer proposal.withdraw();
+
+        meter.begin("sending", proposal.total, null);
+        errdefer meter.end();
+        var sent: u64 = 0;
+        for (proposal.items, 0..) |item, i| {
+            var id_buffer: [20]u8 = undefined;
+            const id = std.fmt.bufPrint(&id_buffer, "{d}", .{i}) catch unreachable;
+            const token = accepted.files.map.get(id) orelse continue;
+            const route = try std.fmt.allocPrint(
+                proposal.arena,
+                protocol.upload_route ++ "?sessionId={s}&fileId={s}&token={s}",
+                .{ accepted.sessionId, id, token },
+            );
+
+            const writer = try proposal.client.begin(route, item.size);
+            if (proposal.content == .text) {
+                try writer.writeAll(proposal.content.text);
+            } else {
+                try copy(proposal.io, item, writer, sent, meter);
+            }
+            const done = try proposal.client.finish();
+            if (done.status != .ok and done.status != .no_content) {
+                return error.PeerFailed;
+            }
+
+            sent += item.size;
+            meter.update(sent);
+        }
+        meter.end();
+    }
+};
 
 fn connectTo(
     io: Io,
@@ -118,7 +166,7 @@ fn connectTo(
         return .init(io, arena, identity, address, null);
     } else |_| {}
 
-    const devices = try discovery.search(io, arena, identity, .{
+    const devices = try discovery.find(io, arena, identity, .{
         .alias = alias,
         .wanted = target,
         .duration = search_time,

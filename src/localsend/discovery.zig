@@ -32,7 +32,9 @@ extern fn saltus_multicast_receive(
 extern fn saltus_multicast_close(handle: isize) void;
 
 const poll_milliseconds = 100;
-const announce_interval: Io.Duration = .fromMilliseconds(700);
+const quick_announcements = 4;
+const quick_interval: Io.Duration = .fromMilliseconds(700);
+const steady_interval: Io.Duration = .fromSeconds(3);
 
 pub const Found = struct {
     alias: []const u8,
@@ -151,17 +153,98 @@ const Collector = struct {
         try collector.add(device, exchange.address);
         try exchange.reply(.ok, collector.own_reply);
     }
+};
 
-    fn found(collector: *Collector, alias: []const u8) !?Found {
+// NOTE: LocalSend answers an announcement by registering over HTTPS, so a server has to run.
+// `search` points into itself and must not move between `open` and `close`.
+pub const Search = struct {
+    server: server_module.Server,
+    serving: ?Io.Future(Io.Cancelable!void),
+    multicast: Multicast,
+    collector: Collector,
+    announcement: []const u8,
+    announced: ?Io.Timestamp,
+    announcements: u32,
+
+    pub fn open(
+        search: *Search,
+        io: Io,
+        arena: std.mem.Allocator,
+        identity: *tls.Identity,
+        alias: []const u8,
+    ) !void {
+        search.server = try .listen(io, arena, identity, 0);
+        errdefer search.server.deinit();
+
+        var device: protocol.Device = .ours(alias, &identity.fingerprint, search.server.port());
+        search.collector = .{
+            .io = io,
+            .arena = arena,
+            .own_fingerprint = &identity.fingerprint,
+            .own_reply = try protocol.stringify(arena, device),
+        };
+        device.announce = true;
+        search.announcement = try protocol.stringify(arena, device);
+
+        search.multicast = try .open();
+        errdefer search.multicast.close();
+
+        search.serving = null;
+        search.announced = null;
+        search.announcements = 0;
+        try search.@"resume"();
+    }
+
+    pub fn close(search: *Search) void {
+        search.pause();
+        search.multicast.close();
+        search.server.deinit();
+    }
+
+    // SECURITY: nothing else may use TLS while the server runs, as mbedTLS has no threading.
+    pub fn pause(search: *Search) void {
+        if (search.serving) |*serving| {
+            serving.cancel(search.collector.io) catch {};
+            search.serving = null;
+        }
+    }
+
+    pub fn @"resume"(search: *Search) !void {
+        search.serving = try search.collector.io.concurrent(
+            serveForever,
+            .{ &search.server, &search.collector },
+        );
+    }
+
+    // NOTE: waits a short while for one datagram, so callers loop on this.
+    pub fn step(search: *Search) !void {
+        const io = search.collector.io;
+        const interval = if (search.announcements < quick_announcements)
+            quick_interval
+        else
+            steady_interval;
+        const due = if (search.announced) |last|
+            last.untilNow(io, .awake).nanoseconds >= interval.nanoseconds
+        else
+            true;
+        if (due) {
+            search.multicast.send(search.announcement);
+            search.announced = .now(io, .awake);
+            search.announcements +|= 1;
+        }
+
+        try receiveOne(&search.multicast, &search.collector);
+    }
+
+    pub fn at(search: *Search, index: usize) !?Found {
+        const collector = &search.collector;
         try collector.mutex.lock(collector.io);
         defer collector.mutex.unlock(collector.io);
 
-        for (collector.devices.items) |device| {
-            if (std.ascii.eqlIgnoreCase(device.alias, alias)) {
-                return device;
-            }
+        if (index >= collector.devices.items.len) {
+            return null;
         }
-        return null;
+        return collector.devices.items[index];
     }
 };
 
@@ -171,58 +254,35 @@ pub const Options = struct {
     duration: Io.Duration,
 };
 
-// NOTE: LocalSend answers an announcement by registering over HTTPS, so a server has to run.
-pub fn search(
+pub fn find(
     io: Io,
     arena: std.mem.Allocator,
     identity: *tls.Identity,
     options: Options,
 ) ![]const Found {
-    var server: server_module.Server = try .listen(io, arena, identity, 0);
-    defer server.deinit();
+    var search: Search = undefined;
+    try search.open(io, arena, identity, options.alias);
+    defer search.close();
 
-    var device: protocol.Device = .ours(options.alias, &identity.fingerprint, server.port());
-    var collector: Collector = .{
-        .io = io,
-        .arena = arena,
-        .own_fingerprint = &identity.fingerprint,
-        .own_reply = try protocol.stringify(arena, device),
-    };
-    device.announce = true;
-    const announcement = try protocol.stringify(arena, device);
-
-    var multicast: Multicast = try .open();
-    defer multicast.close();
-
-    var serving = try io.concurrent(serveForever, .{ &server, &collector });
-    defer _ = serving.cancel(io) catch {};
-
+    var seen: std.ArrayList(Found) = .empty;
     const started: Io.Timestamp = .now(io, .awake);
-    var announced: ?Io.Timestamp = null;
     while (started.untilNow(io, .awake).nanoseconds < options.duration.nanoseconds) {
-        const quiet = if (announced) |last|
-            last.untilNow(io, .awake).nanoseconds >= announce_interval.nanoseconds
-        else
-            true;
-        if (quiet) {
-            multicast.send(announcement);
-            announced = .now(io, .awake);
-        }
+        try search.step();
 
-        try receiveOne(&multicast, &collector);
-        if (options.wanted) |alias| {
-            if (try collector.found(alias) != null) {
-                break;
+        while (try search.at(seen.items.len)) |device| {
+            try seen.append(arena, device);
+
+            const wanted = options.wanted orelse continue;
+            if (std.ascii.eqlIgnoreCase(device.alias, wanted)) {
+                return arena.dupe(Found, &.{device});
             }
         }
     }
 
-    try collector.mutex.lock(io);
-    defer collector.mutex.unlock(io);
-    return collector.devices.items;
+    return seen.items;
 }
 
-fn serveForever(server: *server_module.Server, collector: *Collector) !void {
+fn serveForever(server: *server_module.Server, collector: *Collector) Io.Cancelable!void {
     while (true) {
         server.serve(collector) catch |err| {
             if (err == error.Canceled) {

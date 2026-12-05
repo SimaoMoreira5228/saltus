@@ -36,7 +36,7 @@ pub fn list(
     try identity.generate();
     defer identity.deinit();
 
-    const devices = try discovery.search(console.io, arena, identity, .{
+    const devices = try discovery.find(console.io, arena, identity, .{
         .alias = try alias(arena, identification),
         .duration = listing_time,
     });
@@ -114,7 +114,7 @@ pub fn receive(
     std.log.info("received", .{});
 }
 
-fn alias(arena: std.mem.Allocator, identification: Identification) ![]const u8 {
+pub fn alias(arena: std.mem.Allocator, identification: Identification) ![]const u8 {
     if (identification.name) |name| {
         return name;
     }
