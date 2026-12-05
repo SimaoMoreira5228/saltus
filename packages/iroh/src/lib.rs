@@ -56,7 +56,7 @@ struct Iroh {
 
 impl Iroh {
     // SECURITY: only a long-term key is announced or looked up; throwaway keys stay unlisted.
-    fn open(use_relays: bool, long_term: Option<SecretKey>) -> Option<Self> {
+    fn open(use_relays: bool, long_term: Option<SecretKey>, listens: bool) -> Option<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -72,13 +72,16 @@ impl Iroh {
             .relay_mode(relay_mode)
             .alpns(vec![ALPN.to_vec()]);
 
-        let findable = long_term.is_some();
+        // NOTE: one that only dials must not announce itself, or it would draw the senders meant
+        // for whoever is listening with the same key.
+        let looks_up = long_term.is_some();
         if let Some(key) = long_term {
             builder = builder.secret_key(key);
             if use_relays {
-                builder = builder
-                    .address_lookup(PkarrPublisher::n0_dns())
-                    .address_lookup(DnsAddressLookup::n0_dns());
+                builder = builder.address_lookup(DnsAddressLookup::n0_dns());
+                if listens {
+                    builder = builder.address_lookup(PkarrPublisher::n0_dns());
+                }
             }
         }
 
@@ -86,8 +89,10 @@ impl Iroh {
             let endpoint = builder.bind().await.ok()?;
 
             // NOTE: a network without multicast still has the other ways of finding a peer.
-            if findable
-                && let Ok(mdns) = MdnsAddressLookup::builder().build(endpoint.id())
+            if looks_up
+                && let Ok(mdns) = MdnsAddressLookup::builder()
+                    .advertise(listens)
+                    .build(endpoint.id())
                 && let Ok(lookups) = endpoint.address_lookup()
             {
                 lookups.add(mdns);
@@ -178,10 +183,14 @@ impl Iroh {
 // SECURITY: the contract is `saltus_iroh.h`: handles come from `open`, buffers hold what their
 // lengths say, only `cancel` may run beside another call, and nothing follows `close`.
 #[unsafe(no_mangle)]
-extern "C" fn saltus_iroh_open(use_relays: bool, secret_key: *const [u8; 32]) -> *mut Iroh {
+extern "C" fn saltus_iroh_open(
+    use_relays: bool,
+    secret_key: *const [u8; 32],
+    listens: bool,
+) -> *mut Iroh {
     let long_term = unsafe { secret_key.as_ref() }.map(SecretKey::from_bytes);
 
-    match Iroh::open(use_relays, long_term) {
+    match Iroh::open(use_relays, long_term, listens) {
         Some(iroh) => Box::into_raw(Box::new(iroh)),
         None => ptr::null_mut(),
     }

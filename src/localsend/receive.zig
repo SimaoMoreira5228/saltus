@@ -14,11 +14,13 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 
 const max_files = 10_000;
 const token_length = 32;
+const max_wrong_pins = 3;
 
 pub const Options = struct {
     alias: []const u8,
     directory: []const u8,
     replace: bool,
+    pin: ?[]const u8 = null,
 };
 
 const Pending = struct {
@@ -50,6 +52,8 @@ pub fn Listener(comptime Prompt: type) type {
         meter: *Meter,
         session: ?Session,
         finished: bool,
+        pin: ?[]const u8,
+        wrong_pins: u8,
 
         const Self = @This();
 
@@ -68,6 +72,8 @@ pub fn Listener(comptime Prompt: type) type {
             listener.meter = meter;
             listener.session = null;
             listener.finished = false;
+            listener.pin = options.pin;
+            listener.wrong_pins = 0;
 
             listener.identity = try arena.create(tls.Identity);
             try listener.identity.generate();
@@ -140,9 +146,27 @@ pub fn Listener(comptime Prompt: type) type {
             try exchange.reply(.not_found, "{}");
         }
 
+        // SECURITY: a PIN is short, so a few wrong guesses end the guessing for everyone.
+        fn refusal(listener: *Self, target: []const u8) ?std.http.Status {
+            const pin = listener.pin orelse return null;
+            if (listener.wrong_pins >= max_wrong_pins) {
+                return .too_many_requests;
+            }
+
+            const matches = protocol.matchesPin(target, pin) orelse return .unauthorized;
+            if (matches) {
+                return null;
+            }
+            listener.wrong_pins += 1;
+            return .unauthorized;
+        }
+
         fn prepare(listener: *Self, exchange: *Exchange) !void {
             if (listener.session != null) {
                 return exchange.reply(.conflict, "{}");
+            }
+            if (listener.refusal(exchange.request.head.target)) |status| {
+                return exchange.reply(status, "{}");
             }
 
             var buffer: [4096]u8 = undefined;

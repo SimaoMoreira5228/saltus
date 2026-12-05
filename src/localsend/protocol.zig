@@ -66,7 +66,32 @@ pub fn stringify(arena: std.mem.Allocator, value: anytype) ![]const u8 {
     return std.json.Stringify.valueAlloc(arena, value, .{ .emit_null_optional_fields = false });
 }
 
-// NOTE: every value saltus or LocalSend puts in a query is a UUID or hex, so none is encoded.
+pub fn withPin(arena: std.mem.Allocator, route: []const u8, pin: []const u8) ![]const u8 {
+    var target: std.Io.Writer.Allocating = .init(arena);
+    try target.writer.print("{s}?pin=", .{route});
+    try std.Uri.Component.percentEncode(&target.writer, pin, unreserved);
+    return target.written();
+}
+
+// NOTE: LocalSend encodes a PIN as a form value, where a space may also be a plus.
+pub fn matchesPin(target: []const u8, pin: []const u8) ?bool {
+    const given = queryValue(target, "pin") orelse return null;
+    var buffer: [256]u8 = undefined;
+    if (given.len > buffer.len) {
+        return false;
+    }
+
+    const copy = buffer[0..given.len];
+    @memcpy(copy, given);
+    std.mem.replaceScalar(u8, copy, '+', ' ');
+    return std.mem.eql(u8, std.Uri.percentDecodeInPlace(copy), pin);
+}
+
+fn unreserved(byte: u8) bool {
+    return std.ascii.isAlphanumeric(byte) or std.mem.indexOfScalar(u8, "-._~", byte) != null;
+}
+
+// NOTE: values come back as sent; only a PIN is ever encoded, and `matchesPin` decodes it.
 pub fn queryValue(target: []const u8, name: []const u8) ?[]const u8 {
     const start = std.mem.indexOfScalar(u8, target, '?') orelse return null;
     var pairs = std.mem.splitScalar(u8, target[start + 1 ..], '&');
@@ -78,4 +103,15 @@ pub fn queryValue(target: []const u8, name: []const u8) ?[]const u8 {
     }
 
     return null;
+}
+
+test "a PIN survives the query it travels in" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const target = try withPin(arena.allocator(), prepare_route, "a b&+%1");
+    try std.testing.expectEqual(true, matchesPin(target, "a b&+%1"));
+    try std.testing.expectEqual(false, matchesPin(target, "a b"));
+    try std.testing.expectEqual(true, matchesPin("/x?pin=a+b", "a b"));
+    try std.testing.expectEqual(null, matchesPin(prepare_route, "1234"));
 }

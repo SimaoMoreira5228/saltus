@@ -25,6 +25,7 @@ pub const Receiving = struct {
     directory: []const u8,
     replace: bool,
     yes: bool,
+    pin: ?[]const u8 = null,
 };
 
 pub fn list(
@@ -58,11 +59,12 @@ pub fn send(
     identification: Identification,
     target: []const u8,
     content: Content,
+    pin: ?[]const u8,
 ) !void {
     var meter: Meter = try .init(console.io);
     const own = try alias(arena, identification);
     std.log.info("nearby protocol: LocalSend", .{});
-    try sending.run(console.io, arena, own, target, content, &meter);
+    try sending.run(console.io, arena, own, target, content, pin, &meter);
     std.log.info("sent", .{});
 }
 
@@ -106,6 +108,7 @@ pub fn receive(
         .alias = try alias(arena, identification),
         .directory = options.directory,
         .replace = options.replace,
+        .pin = options.pin,
     };
     const prompt: Prompt = .{ .console = console, .yes = options.yes };
 

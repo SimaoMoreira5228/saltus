@@ -136,6 +136,11 @@ pub fn receive(
     };
     defer listener.close();
 
+    const claim = if (reachable) |own| claimContacts(io, arena, own) else null;
+    defer if (claim) |file| {
+        file.close(io);
+    };
+
     while (true) {
         gate.offered.reset();
         gate.granted.reset();
@@ -146,7 +151,7 @@ pub fn receive(
             }
         };
 
-        const endpoint = if (reachable) |own| listenForContacts(io, arena, own) else null;
+        const endpoint = if (claim != null) listenForContacts(io, arena, reachable.?) else null;
         var contact_won = false;
         defer if (endpoint) |idle| {
             if (!contact_won) {
@@ -208,12 +213,23 @@ pub fn receive(
     }
 }
 
-fn listenForContacts(io: Io, arena: std.mem.Allocator, own: Reachable) ?*iroh.Endpoint {
+fn claimContacts(io: Io, arena: std.mem.Allocator, own: Reachable) ?Io.File {
     if (!iroh.enabled or !own.paired) {
         return null;
     }
 
-    return contacts.openEndpoint(io, arena, own.config, own.use_relays) catch |err| {
+    return contacts.claimListening(io, arena, own.config) catch |err| {
+        if (err == error.AlreadyListening) {
+            std.log.info("another saltus is already taking what contacts send", .{});
+        } else {
+            std.log.warn("contacts cannot reach this device: {t}", .{err});
+        }
+        return null;
+    };
+}
+
+fn listenForContacts(io: Io, arena: std.mem.Allocator, own: Reachable) ?*iroh.Endpoint {
+    return contacts.openEndpoint(io, arena, own.config, own.use_relays, true) catch |err| {
         std.log.warn("contacts cannot reach this device: {t}", .{err});
         return null;
     };
@@ -250,7 +266,7 @@ fn pick(
         search.pause();
         try console.say("waiting for {f} to accept", .{sessions.printable(device.alias)});
         const client: Client = try .init(io, arena, identity, device.address, device.fingerprint);
-        if (Proposal.make(io, arena, client, alias, content)) |proposal| {
+        if (Proposal.make(io, arena, client, alias, content, null)) |proposal| {
             return proposal;
         } else |err| {
             if (err == error.Canceled) {

@@ -23,6 +23,7 @@ pub const usage =
     \\
     \\options:
     \\  --code                  wormhole code only, without nearby devices
+    \\  --pin <pin>             LocalSend PIN: the one asked for, or one to ask of senders
     \\  --name <name>           how nearby devices see this one (default: host name)
     \\  -o, --output <dir>      where received files go (default: current directory;
     \\                          inbox: Downloads/Saltus)
@@ -43,6 +44,7 @@ pub const Options = struct {
     text: ?[]const u8 = null,
     to: ?[]const u8 = null,
     name: ?[]const u8 = null,
+    pin: ?[]const u8 = null,
     nearby: bool = false,
     code_only: bool = false,
     ticket: bool = false,
@@ -86,6 +88,8 @@ pub const Options = struct {
                 options.output = try value(args, &i);
             } else if (is(arg, "--to")) {
                 options.to = try value(args, &i);
+            } else if (is(arg, "--pin")) {
+                options.pin = try value(args, &i);
             } else if (is(arg, "--name")) {
                 options.name = try value(args, &i);
             } else if (is(arg, "--code")) {
@@ -155,6 +159,10 @@ pub const Options = struct {
             return error.Usage;
         }
         if (options.nearby and (options.command != .receive or has_path)) {
+            return error.Usage;
+        }
+
+        if (options.pin != null and options.to == null and !options.nearby) {
             return error.Usage;
         }
 

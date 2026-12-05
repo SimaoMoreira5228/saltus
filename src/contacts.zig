@@ -77,9 +77,28 @@ pub fn openEndpoint(
     arena: std.mem.Allocator,
     config: []const u8,
     use_relays: bool,
+    listens: bool,
 ) !*iroh.Endpoint {
     const identity: identities.Identity = try .load(io, arena, config);
-    return .open(arena, use_relays, &identity.seed);
+    return .open(arena, use_relays, .{
+        .secret_key = &identity.seed,
+        .listens = listens,
+    });
+}
+
+// NOTE: two processes listening with one key would take each other's senders. The claim lasts until
+// the file is closed.
+pub fn claimListening(io: Io, arena: std.mem.Allocator, config: []const u8) !Io.File {
+    try Io.Dir.cwd().createDirPath(io, config);
+    const path = try std.fs.path.join(arena, &.{ config, "listen.lock" });
+
+    return Io.Dir.cwd().createFile(io, path, .{
+        .truncate = false,
+        .lock = .exclusive,
+        .lock_nonblocking = true,
+    }) catch |err| {
+        return if (err == error.WouldBlock) error.AlreadyListening else err;
+    };
 }
 
 pub fn send(
@@ -91,7 +110,7 @@ pub fn send(
     source: sending.Source,
 ) !void {
     var meter: Meter = try .init(console.io);
-    const endpoint = try openEndpoint(console.io, arena, config, use_relays);
+    const endpoint = try openEndpoint(console.io, arena, config, use_relays, false);
     try direct.send(console.io, arena, endpoint, contact, source, &meter);
     std.log.info("sent", .{});
 }
@@ -159,12 +178,15 @@ pub fn inbox(
     var memory: std.heap.ArenaAllocator = .init(gpa);
     defer memory.deinit();
 
+    const claim = try claimListening(io, memory.allocator(), config);
+    defer claim.close(io);
+
     std.log.info("receiving into {s}", .{options.directory});
     while (true) {
         _ = memory.reset(.retain_capacity);
         const arena = memory.allocator();
 
-        const endpoint = try openEndpoint(io, arena, config, use_relays);
+        const endpoint = try openEndpoint(io, arena, config, use_relays, true);
         const offered = direct.await(io, arena, endpoint, config) catch |err| {
             endpoint.close();
             std.log.warn("a contact could not be heard: {t}", .{err});

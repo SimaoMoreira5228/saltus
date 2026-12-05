@@ -28,6 +28,7 @@ pub fn run(
     alias: []const u8,
     target: []const u8,
     content: Content,
+    pin: ?[]const u8,
     meter: *Meter,
 ) !void {
     const identity = try arena.create(tls.Identity);
@@ -36,7 +37,7 @@ pub fn run(
 
     const client = try connectTo(io, arena, identity, alias, target);
     std.log.info("waiting for the other side to accept", .{});
-    var proposal: Proposal = try .make(io, arena, client, alias, content);
+    var proposal: Proposal = try .make(io, arena, client, alias, content, pin);
     defer proposal.close();
     try proposal.upload(meter);
 }
@@ -57,6 +58,7 @@ pub const Proposal = struct {
         client: Client,
         alias: []const u8,
         content: Content,
+        pin: ?[]const u8,
     ) !Proposal {
         var proposal: Proposal = .{
             .io = io,
@@ -89,7 +91,11 @@ pub const Proposal = struct {
         }
 
         const body = try protocol.stringify(arena, request);
-        const reply = try proposal.client.post(protocol.prepare_route, body);
+        const route = if (pin) |code|
+            try protocol.withPin(arena, protocol.prepare_route, code)
+        else
+            protocol.prepare_route;
+        const reply = try proposal.client.post(route, body);
         switch (reply.status) {
             .ok => proposal.accepted = try protocol.parse(
                 protocol.PrepareResponse,
@@ -98,7 +104,8 @@ pub const Proposal = struct {
             ),
             .no_content => {},
             .forbidden => return error.Rejected,
-            .unauthorized => return error.PinRequired,
+            .unauthorized => return if (pin == null) error.PinRequired else error.WrongPin,
+            .too_many_requests => return error.TooManyAttempts,
             .conflict => return error.PeerBusy,
             else => return error.PeerFailed,
         }

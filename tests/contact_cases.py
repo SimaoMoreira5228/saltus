@@ -116,6 +116,13 @@ def receive_unattended(clients, root, saltus, source):
         deliver(taken=True)
         assert filecmp.cmp(source, output / source.name, shallow=False)
 
+        second = saltus("laptop", "inbox", "--no-relay", "-o", str(output))
+        try:
+            _, errors = second.communicate(timeout=TIMEOUT)
+        finally:
+            second.kill()
+        assert second.returncode and "already" in errors, errors
+
         (output / source.name).unlink()
         configure("rm", "desk")
         deliver(taken=False)

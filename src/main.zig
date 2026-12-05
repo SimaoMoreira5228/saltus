@@ -66,6 +66,7 @@ pub fn main(init: std.process.Init) !u8 {
                 .directory = options.directory(),
                 .replace = options.replace,
                 .yes = options.yes,
+                .pin = options.pin,
             })
         else
             receive(console, arena, options, init.environ_map),
@@ -106,6 +107,9 @@ fn sendTo(
     const config = try contacts.directory(arena, environment);
     const book: books.Book = try .load(console.io, arena, config);
     if (book.named(target)) |found| {
+        if (options.pin != null) {
+            return error.PinNotUsed;
+        }
         const relay = if (options.relay) |text| try transit.Endpoint.parse(text) else null;
         const source: sending.Source = if (options.text) |text|
             .{ .text = text }
@@ -118,7 +122,7 @@ fn sendTo(
     try nearby.send(console, arena, .{
         .name = options.name,
         .environment = environment,
-    }, target, content(options));
+    }, target, content(options), options.pin);
 }
 
 fn manageContacts(
@@ -486,7 +490,11 @@ fn describe(err: anyerror) []const u8 {
         error.DeviceNotFound => "no nearby device has that name; try saltus nearby",
         error.FingerprintMismatch => "the device did not present the certificate it announced",
         error.MulticastUnavailable => "this network does not allow discovery; use --to <ip>",
-        error.PinRequired => "the other side asks for a PIN, which saltus cannot send yet",
+        error.PinRequired => "the other side asks for a PIN; pass it with --pin",
+        error.WrongPin => "the other side did not accept that PIN",
+        error.TooManyAttempts => "too many wrong PINs; the other side has stopped listening to them",
+        error.PinNotUsed => "contacts have no PIN; --pin is for nearby devices",
+        error.AlreadyListening => "another saltus is already taking what contacts send",
         error.PeerBusy => "the other side is busy with another transfer",
         error.PeerCanceled => "the other side canceled the transfer",
         error.OfferMismatch => "the sender's files do not match what was offered",
@@ -497,6 +505,7 @@ fn describe(err: anyerror) []const u8 {
 
 test {
     _ = nearby;
+    _ = @import("localsend/protocol.zig");
     _ = contacts;
     _ = tickets;
     _ = books;

@@ -8,6 +8,11 @@ const Io = std.Io;
 pub const enabled = options.iroh;
 pub const max_address = 4096;
 
+pub const LongTerm = struct {
+    secret_key: *const [32]u8,
+    listens: bool,
+};
+
 pub const Endpoint = struct {
     handle: *anyopaque,
     reader: Io.Reader,
@@ -15,18 +20,21 @@ pub const Endpoint = struct {
     read_buffer: [64 * 1024]u8,
     write_buffer: [256]u8,
 
-    // NOTE: with a `secret_key` the endpoint can be found by its public key, without an address.
+    // NOTE: with a long-term key, others are looked up by theirs, and a listener can be found.
     pub fn open(
         arena: std.mem.Allocator,
         use_relays: bool,
-        secret_key: ?*const [32]u8,
+        long_term: ?LongTerm,
     ) !*Endpoint {
         if (!enabled) {
             return error.IrohUnavailable;
         }
 
         const endpoint = try arena.create(Endpoint);
-        endpoint.handle = c.saltus_iroh_open(use_relays, @ptrCast(secret_key)) orelse return error.IrohUnavailable;
+        const secret = if (long_term) |own| own.secret_key else null;
+        const listens = if (long_term) |own| own.listens else false;
+        endpoint.handle = c.saltus_iroh_open(use_relays, @ptrCast(secret), listens) orelse
+            return error.IrohUnavailable;
         endpoint.reader = .{
             .vtable = &.{ .stream = read },
             .buffer = &endpoint.read_buffer,

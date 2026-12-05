@@ -48,6 +48,7 @@ def send(saltus, receiver, *what, fails=False):
         timeout=TIMEOUT,
     )
     assert bool(sent.returncode) == fails, sent.stdout + sent.stderr
+    return sent.stderr
 
 
 def post(port, route, body):
@@ -129,6 +130,23 @@ def hostile_sender(saltus, root):
     assert (output / "file").read_bytes() == b"data"
 
 
+def pin(saltus, root):
+    output = root / "pinned"
+    receiver = Receiver(saltus, output, "--pin", "12 &34")
+    message = ("--text", "behind a pin")
+    assert "--pin" in send(saltus, receiver, *message, fails=True)
+    assert "did not accept" in send(saltus, receiver, *message, "--pin", "1234", fails=True)
+    send(saltus, receiver, *message, "--pin", "12 &34")
+    assert "behind a pin" in receiver.finish()
+
+    receiver = Receiver(saltus, output, "--pin", "9999")
+    for _ in range(3):
+        send(saltus, receiver, *message, "--pin", "0000", fails=True)
+    assert "too many" in send(saltus, receiver, *message, "--pin", "9999", fails=True)
+    receiver.process.kill()
+    receiver.process.communicate()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--saltus", type=Path, default=Path("zig-out/bin/saltus"))
@@ -136,7 +154,7 @@ def main():
 
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
-        for case in (files_and_folders, text, hostile_sender):
+        for case in (files_and_folders, text, hostile_sender, pin):
             case(saltus, root)
             print(f"ok  {case.__name__.replace('_', ' ')}")
 
