@@ -316,6 +316,7 @@ test {
     _ = codes;
     _ = sessions;
     _ = transit;
+    _ = @import("wormhole/interfaces.zig");
     _ = @import("transfer/message.zig");
     _ = keys;
     _ = @import("wormhole/records.zig");

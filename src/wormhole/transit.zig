@@ -9,9 +9,9 @@ const IpAddress = Io.net.IpAddress;
 
 pub const public_relay = "transit.magic-wormhole.io:4001";
 
-const max_candidates = 16;
-const max_local_addresses = 8;
+const max_candidates = 24;
 const acceptors = 2;
+const families = 2;
 const relay_head_start: Io.Duration = .fromSeconds(2);
 const connect_timeout: Io.Duration = .fromSeconds(30);
 
@@ -166,6 +166,7 @@ const Outcome = union(enum) {
 pub const Transit = struct {
     handshake: Handshake,
     server: Io.net.Server,
+    server6: ?Io.net.Server,
     relay: ?Endpoint,
     info: Info,
 
@@ -180,23 +181,31 @@ pub const Transit = struct {
         var server = try any.listen(io, .{});
         errdefer server.deinit(io);
 
-        var buffer: [max_local_addresses]interfaces.Ip4 = undefined;
-        var addresses: []const interfaces.Ip4 = interfaces.collect(&buffer);
+        const any6: IpAddress = .{ .ip6 = .unspecified(0) };
+        var server6: ?Io.net.Server = any6.listen(io, .{}) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => null,
+        };
+        errdefer if (server6) |*listening| {
+            listening.deinit(io);
+        };
+
+        var buffer: [interfaces.max_addresses]interfaces.Address = undefined;
+        var addresses: []const interfaces.Address = interfaces.collect(&buffer);
         if (addresses.len == 0) {
-            addresses = &.{.{ 127, 0, 0, 1 }};
+            addresses = &.{.{ .ip4 = .{ 127, 0, 0, 1 } }};
         }
 
         var hints: std.ArrayList(Hint) = .empty;
         for (addresses) |address| {
+            const listening = switch (address) {
+                .ip4 => server,
+                .ip6 => server6 orelse continue,
+            };
             try hints.append(arena, .{
                 .type = "direct-tcp-v1",
-                .hostname = try std.fmt.allocPrint(arena, "{d}.{d}.{d}.{d}", .{
-                    address[0],
-                    address[1],
-                    address[2],
-                    address[3],
-                }),
-                .port = server.socket.address.getPort(),
+                .hostname = try hostname(arena, address),
+                .port = listening.socket.address.getPort(),
                 .priority = 0,
             });
         }
@@ -218,6 +227,7 @@ pub const Transit = struct {
         return .{
             .handshake = .init(io, role, key),
             .server = server,
+            .server6 = server6,
             .relay = relay,
             .info = .{ .@"abilities-v1" = abilities, .@"hints-v1" = hints.items },
         };
@@ -225,13 +235,16 @@ pub const Transit = struct {
 
     pub fn close(transit: *Transit, io: Io) void {
         transit.server.deinit(io);
+        if (transit.server6) |*server6| {
+            server6.deinit(io);
+        }
     }
 
     pub fn connect(transit: *Transit, io: Io, peer: Info) !Link {
         var candidates: [max_candidates]Candidate = undefined;
         const count = transit.collectCandidates(peer, &candidates);
 
-        var results: [max_candidates + acceptors + 1]Outcome = undefined;
+        var results: [max_candidates + families * acceptors + 1]Outcome = undefined;
         var select: Io.Select(Outcome) = .init(io, &results);
         defer while (select.cancel()) |outcome| {
             discard(io, outcome);
@@ -249,6 +262,9 @@ pub const Transit = struct {
         }
         for (0..acceptors) |_| {
             try select.concurrent(.attempt, accept, .{ io, &transit.handshake, &transit.server });
+            if (transit.server6) |*server6| {
+                try select.concurrent(.attempt, accept, .{ io, &transit.handshake, server6 });
+            }
         }
         try select.concurrent(.timeout, Io.sleep, .{ io, connect_timeout, .awake });
 
@@ -319,6 +335,24 @@ pub const Transit = struct {
     }
 };
 
+fn hostname(arena: std.mem.Allocator, address: interfaces.Address) ![]const u8 {
+    switch (address) {
+        .ip4 => |bytes| return std.fmt.allocPrint(arena, "{d}.{d}.{d}.{d}", .{
+            bytes[0],
+            bytes[1],
+            bytes[2],
+            bytes[3],
+        }),
+        .ip6 => |bytes| {
+            const unresolved: Io.net.Ip6Address.Unresolved = .{
+                .bytes = bytes,
+                .interface_name = null,
+            };
+            return std.fmt.allocPrint(arena, "{f}", .{unresolved});
+        },
+    }
+}
+
 fn dial(io: Io, handshake: *const Handshake, candidate: Candidate, delay: Io.Duration) anyerror!Link {
     try io.sleep(delay, .awake);
 
@@ -369,4 +403,29 @@ test "handshake lines fill their buffers" {
     const handshake: Handshake = .init(std.testing.io, .sender, @splat(1));
     try std.testing.expect(std.mem.endsWith(u8, &handshake.relay, "\n"));
     try std.testing.expect(std.mem.endsWith(u8, &handshake.receiver, " ready\n\n"));
+}
+
+test "peers meet directly over IPv6" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const io = std.testing.io;
+
+    var sender: Transit = try .open(io, arena.allocator(), .sender, @splat(5), null);
+    defer sender.close(io);
+    var receiver: Transit = try .open(io, arena.allocator(), .receiver, @splat(5), null);
+    defer receiver.close(io);
+    const server6 = sender.server6 orelse return error.SkipZigTest;
+
+    var accepting = try io.concurrent(Transit.connect, .{ &sender, io, Info{} });
+    const hints: []const Hint = &.{.{
+        .type = "direct-tcp-v1",
+        .hostname = "::1",
+        .port = server6.socket.address.getPort(),
+    }};
+    const dialled = try receiver.connect(io, .{ .@"hints-v1" = hints });
+    defer dialled.stream.close(io);
+
+    const accepted = try accepting.await(io);
+    defer accepted.stream.close(io);
+    try std.testing.expectEqual(.direct, accepted.route);
 }
