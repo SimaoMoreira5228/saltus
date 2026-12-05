@@ -158,6 +158,17 @@ pub const Offered = struct {
     sender: ?[]const u8,
     offer: sessions.Offer,
     channel: *Channel,
+    accept_up_to: ?u64 = null,
+
+    pub fn permitted(offered: *const Offered) bool {
+        const limit = offered.accept_up_to orelse return false;
+        if (offered.offer.bale) |files| {
+            return files.bytes <= limit;
+        }
+
+        const message = offered.offer.message orelse return false;
+        return message.len <= limit;
+    }
 
     pub fn answer(offered: *const Offered, take: bool) !void {
         const reply = if (take) accepted else declined;
@@ -170,12 +181,14 @@ pub fn await(
     io: Io,
     arena: std.mem.Allocator,
     endpoint: *iroh.Endpoint,
-    book: *const books.Book,
+    config: []const u8,
 ) anyerror!Offered {
     const contact = while (true) {
         try endpoint.accept("");
 
-        // SECURITY: a stranger who learned this key gets nothing read or written.
+        // SECURITY: a stranger who learned this key gets nothing read or written. The book is read
+        // only now, so a contact revoked while this waited is already gone.
+        const book: books.Book = try .load(io, arena, config);
         const id = std.fmt.bytesToHex(try endpoint.remote(), .lower);
         if (book.identified(&id)) |known| {
             break book.contacts.items[known];
@@ -191,6 +204,7 @@ pub fn await(
         .sender = contact.name,
         .offer = try readOffer(arena, channel),
         .channel = channel,
+        .accept_up_to = contact.accept_up_to,
     };
 }
 

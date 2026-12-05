@@ -7,64 +7,14 @@ Needs magic-wormhole, magic-wormhole-mailbox-server and magic-wormhole-transit-r
 import argparse
 import filecmp
 import os
-import pty
 import random
-import re
-import select
 import shutil
-import signal
-import socket
 import subprocess
 import tempfile
-import time
 from pathlib import Path
 
-TIMEOUT = 60
-
-
-def free_port():
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        return listener.getsockname()[1]
-
-
-def wait_for(port):
-    deadline = time.monotonic() + TIMEOUT
-    while time.monotonic() < deadline:
-        try:
-            socket.create_connection(("127.0.0.1", port), timeout=1).close()
-            return
-        except OSError:
-            time.sleep(0.1)
-    raise RuntimeError(f"nothing listening on port {port}")
-
-
-class Clients:
-    def __init__(self, arguments, mailbox_port, relay_port):
-        mailbox = f"ws://127.0.0.1:{mailbox_port}/v1"
-        self.saltus_command = str(arguments.saltus.resolve())
-        self.saltus_options = ["--mailbox", mailbox, "--transit", f"127.0.0.1:{relay_port}"]
-        self.wormhole_prefix = [
-            arguments.wormhole,
-            f"--relay-url={mailbox}",
-            f"--transit-helper=tcp:127.0.0.1:{relay_port}",
-        ]
-
-    def send(self, client, code, what, text):
-        if client == "saltus":
-            paths = what if isinstance(what, list) else [what]
-            operand = ["--text", what] if text else paths
-            return [self.saltus_command, "send", *operand, *self.saltus_options]
-        operand = ["--text", what] if text else [what]
-        return [*self.wormhole_prefix, "send", "--hide-progress", f"--code={code}", *operand]
-
-    def receive(self, client, code, output, replace=False):
-        if client == "saltus":
-            options = ["--yes", "--output", str(output), *self.saltus_options]
-            if replace:
-                options.append("--replace")
-            return [self.saltus_command, "receive", code, *options]
-        return [*self.wormhole_prefix, "receive", "--hide-progress", "--accept-file", code]
+from contact_cases import pair_and_send, send_by_ticket
+from harness import TIMEOUT, Clients, Terminal, assert_same_tree, free_port, wait_for
 
 
 def transfer(clients, sender, receiver, what, output, text=False, replace=False, fails=False):
@@ -242,53 +192,6 @@ def reject_wrong_code(clients, receiver, output):
     assert "secret" not in received.stdout, received.stdout
 
 
-class Terminal:
-    """A saltus on a terminal, which is where it also deals with nearby devices."""
-
-    def __init__(self, command):
-        self.process_id, self.descriptor = pty.fork()
-        if self.process_id == 0:
-            os.execv(command[0], command)
-        self.text = ""
-        self.exited = False
-
-    def wait_for(self, pattern):
-        deadline = time.monotonic() + TIMEOUT
-        while time.monotonic() < deadline:
-            found = re.search(pattern, self.text)
-            if found:
-                return found
-            self.read()
-        raise AssertionError(f"never saw {pattern!r} in:\n{self.text}")
-
-    def type(self, text):
-        os.write(self.descriptor, text.encode())
-
-    def finish(self):
-        deadline = time.monotonic() + TIMEOUT
-        while time.monotonic() < deadline:
-            self.read()
-            process_id, status = os.waitpid(self.process_id, os.WNOHANG)
-            if process_id:
-                self.exited = True
-                return os.waitstatus_to_exitcode(status)
-        raise AssertionError(f"still running:\n{self.text}")
-
-    def kill(self):
-        if not self.exited:
-            os.kill(self.process_id, signal.SIGKILL)
-            os.waitpid(self.process_id, 0)
-        os.close(self.descriptor)
-
-    def read(self):
-        if not select.select([self.descriptor], [], [], 0.1)[0]:
-            return
-        try:
-            self.text += os.read(self.descriptor, 65536).decode(errors="replace")
-        except OSError:
-            time.sleep(0.1)
-
-
 def code_or_nearby(clients, root):
     source = root / "raced.bin"
     source.write_bytes(os.urandom(5000))
@@ -380,88 +283,6 @@ def receive_from_either(clients, root):
     assert filecmp.cmp(source, output / source.name, shallow=False)
 
 
-def pair_and_send(clients, root):
-    mailbox = clients.saltus_options[:2]
-    homes = {name: root / f"config {name}" for name in ("desk", "laptop")}
-    environments = {
-        name: {**os.environ, "XDG_CONFIG_HOME": str(home)} for name, home in homes.items()
-    }
-
-    def saltus(owner, *arguments, **options):
-        return subprocess.Popen(
-            [clients.saltus_command, *arguments],
-            env=environments[owner],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            **options,
-        )
-
-    first = saltus("desk", "pair", "--name", "desk", *mailbox)
-    try:
-        code = first.stdout.readline().removeprefix("code: ").strip()
-        second = saltus("laptop", "pair", code, "--name", "laptop", *mailbox)
-        try:
-            first.stdin.write("y\n")
-            first.stdin.flush()
-            _, second_errors = second.communicate("y\n", timeout=TIMEOUT)
-            _, first_errors = first.communicate(timeout=TIMEOUT)
-        finally:
-            second.kill()
-    finally:
-        first.kill()
-    assert first.returncode == 0 and second.returncode == 0, first_errors + second_errors
-
-    source = root / "to a contact.bin"
-    source.write_bytes(os.urandom(300000))
-
-    def deliver(sender_name, output, answer, fails=False):
-        output.mkdir()
-        previous = os.environ["XDG_CONFIG_HOME"] if "XDG_CONFIG_HOME" in os.environ else None
-        os.environ["XDG_CONFIG_HOME"] = str(homes["laptop"])
-        receiving = Terminal(
-            [clients.saltus_command, "receive", "--no-relay", "--output", str(output), *mailbox]
-        )
-        if previous is None:
-            del os.environ["XDG_CONFIG_HOME"]
-        else:
-            os.environ["XDG_CONFIG_HOME"] = previous
-
-        try:
-            receiving.wait_for("code: ")
-            sending = saltus(sender_name, "send", "--to", "laptop", "--no-relay", str(source))
-            try:
-                if answer is None:
-                    _, errors = sending.communicate(timeout=TIMEOUT)
-                    assert sending.returncode, errors
-                    assert "accept?" not in receiving.text, receiving.text
-                    assert not list(output.iterdir())
-                    return
-                receiving.wait_for(r"from desk \(contact\)(?s:.*)accept\? ")
-                receiving.type(f"{answer}\n")
-                assert bool(receiving.finish()) == fails, receiving.text
-                _, errors = sending.communicate(timeout=TIMEOUT)
-                assert bool(sending.returncode) == fails, errors
-            finally:
-                sending.kill()
-        finally:
-            receiving.kill()
-
-    stranger = root / "config stranger"
-    (stranger / "saltus").mkdir(parents=True)
-    known = (homes["desk"] / "saltus" / "contacts.json").read_text()
-    (stranger / "saltus" / "contacts.json").write_text(known)
-    environments["stranger"] = {**os.environ, "XDG_CONFIG_HOME": str(stranger)}
-    deliver("stranger", root / "from a stranger", None, fails=True)
-
-    deliver("desk", root / "declined by contact", "n", fails=True)
-    assert not list((root / "declined by contact").iterdir())
-
-    deliver("desk", root / "from contact", "y")
-    assert filecmp.cmp(source, root / "from contact" / source.name, shallow=False)
-
-
 def stream_from_stdin(clients, root):
     data = os.urandom(3 * 1024 * 1024 + 5)
     for receiver in ("saltus", "wormhole"):
@@ -523,7 +344,8 @@ def receive_into_pipe(clients, root):
             sending.kill()
 
         if what == folder:
-            assert received.returncode and sending.returncode and not received.stdout, received.stderr
+            assert received.returncode and sending.returncode, received.stderr
+            assert not received.stdout, received.stdout
         else:
             assert received.returncode == 0 and sending.returncode == 0, received.stderr
             assert received.stdout == source.read_bytes()
@@ -553,45 +375,6 @@ def doctor_reports(clients):
     assert "transit relay  cannot reach" in broken.stdout, broken.stdout
 
 
-def send_by_ticket(clients, root):
-    source = root / "by ticket.bin"
-    source.write_bytes(os.urandom(300000))
-    output = root / "ticketed"
-    output.mkdir()
-    sending = subprocess.Popen(
-        [clients.saltus_command, "send", "--ticket", "--no-relay", str(source)],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        text=True,
-    )
-
-    def receive(ticket):
-        return subprocess.run(
-            [clients.saltus_command, "receive", ticket, "--yes", "--no-relay", "-o", str(output)],
-            capture_output=True,
-            text=True,
-            timeout=TIMEOUT,
-        )
-
-    try:
-        ticket = sending.stdout.readline().removeprefix("ticket: ").strip()
-        assert ticket.startswith("saltus1"), ticket
-
-        # Characters 50 to 60 fall inside the token.
-        position = len("saltus1") + 50
-        other = "A" if ticket[position] != "A" else "B"
-        guessed = receive(ticket[:position] + other + ticket[position + 1 :])
-        assert guessed.returncode and not list(output.iterdir()), guessed.stderr
-
-        received = receive(ticket)
-        assert received.returncode == 0, received.stderr
-        sending.communicate(timeout=TIMEOUT)
-        assert sending.returncode == 0
-    finally:
-        sending.kill()
-    assert filecmp.cmp(source, output / source.name, shallow=False)
-
-
 def make_inputs(root):
     big = root / "big file ç.bin"
     big.write_bytes(os.urandom(3 * 1024 * 1024 + 7))
@@ -602,15 +385,6 @@ def make_inputs(root):
     (folder / "a.txt").write_text("saltus\n" * 1000)
     (folder / "inner" / "b.bin").write_bytes(os.urandom(70000))
     return big, empty, folder
-
-
-def assert_same_tree(expected, actual):
-    comparison = filecmp.dircmp(expected, actual, shallow=False)
-    differences = comparison.left_only + comparison.right_only + comparison.diff_files
-    if differences:
-        raise AssertionError(f"{actual} differs: {differences}")
-    for name in comparison.common_dirs:
-        assert_same_tree(expected / name, actual / name)
 
 
 def run_cases(clients, root):
@@ -652,7 +426,7 @@ def run_cases(clients, root):
     print("ok  receive takes a typed code or a nearby offer, which --yes does not accept")
 
     pair_and_send(clients, root)
-    print("ok  paired contacts send to each other without a code")
+    print("ok  paired contacts send without a code, and an inbox takes only what is allowed")
 
     stream_from_stdin(clients, root)
     print("ok  standard input streams to saltus and arrives as a file at wormhole")

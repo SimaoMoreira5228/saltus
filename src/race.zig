@@ -3,7 +3,6 @@ const std = @import("std");
 const code_prompt = @import("code_prompt.zig");
 const Console = @import("console.zig").Console;
 const contacts = @import("contacts.zig");
-const books = @import("contacts/book.zig");
 const direct = @import("contacts/direct.zig");
 const Client = @import("localsend/client.zig").Client;
 const discovery = @import("localsend/discovery.zig");
@@ -104,7 +103,7 @@ const Waiting = union(enum) {
 pub const Reachable = struct {
     config: []const u8,
     use_relays: bool,
-    book: books.Book,
+    paired: bool,
 };
 
 pub const Received = union(enum) {
@@ -179,7 +178,7 @@ pub fn receive(
                     io,
                     arena,
                     waiting,
-                    &reachable.?.book,
+                    reachable.?.config,
                 });
             }
 
@@ -210,7 +209,7 @@ pub fn receive(
 }
 
 fn listenForContacts(io: Io, arena: std.mem.Allocator, own: Reachable) ?*iroh.Endpoint {
-    if (!iroh.enabled or own.book.contacts.items.len == 0) {
+    if (!iroh.enabled or !own.paired) {
         return null;
     }
 

@@ -3,6 +3,7 @@ const std = @import("std");
 const Channel = @import("transfer/channel.zig").Channel;
 const chunks = @import("transfer/chunks.zig");
 const code_prompt = @import("code_prompt.zig");
+const command_line = @import("command_line.zig");
 const Console = @import("console.zig").Console;
 const doctor = @import("doctor.zig");
 const listening = @import("localsend/receive.zig");
@@ -23,164 +24,8 @@ const tickets = @import("ticket.zig");
 const transit = @import("wormhole/transit.zig");
 
 const Io = std.Io;
-
-const usage =
-    \\usage:
-    \\  saltus send <files or folders>          code, or pick a nearby device
-    \\  saltus send -                           stream standard input, with a code
-    \\  saltus send --text <message>
-    \\  saltus send --ticket <files or folders>  a long string instead of a code, no server
-    \\  saltus send --to <contact|nearby name|ip[:port]> <files or folders | --text message>
-    \\  saltus receive [code|ticket]            neither: type one, or accept a nearby device
-    \\  saltus receive --nearby
-    \\  saltus receive [code] -o -              write a file, stream or message to a pipe
-    \\  saltus nearby
-    \\  saltus doctor                           what works from this machine and network
-    \\  saltus pair [code]                      make a contact, once, with a code
-    \\  saltus contacts [rm <name> | rename <name> <new name>]
-    \\
-    \\options:
-    \\  --code                  wormhole code only, without nearby devices
-    \\  --name <name>           how nearby devices see this one (default: host name)
-    \\  -o, --output <dir>      where received files go (default: current directory)
-    \\  -y, --yes               accept the offer without asking
-    \\  --verify                compare a verifier with the other side before going on
-    \\  --replace               overwrite files that differ from the received ones
-    \\  --mailbox <ws url>      mailbox server
-    \\  --transit <host:port>   transit relay
-    \\  --no-relay              direct connections only
-    \\
-;
-
-const Command = enum { send, receive, nearby, pair, contacts, doctor };
-
-const Options = struct {
-    command: Command,
-    operands: []const []const u8 = &.{},
-    text: ?[]const u8 = null,
-    to: ?[]const u8 = null,
-    name: ?[]const u8 = null,
-    nearby: bool = false,
-    code_only: bool = false,
-    ticket: bool = false,
-    output: []const u8 = ".",
-    yes: bool = false,
-    replace: bool = false,
-    verify: bool = false,
-    mailbox: []const u8 = sessions.public_mailbox,
-    relay: ?[]const u8 = transit.public_relay,
-
-    fn pipes(options: Options) bool {
-        return std.mem.eql(u8, options.output, "-");
-    }
-
-    fn parse(arena: std.mem.Allocator, args: []const [:0]const u8) !Options {
-        if (args.len < 2) {
-            return error.Usage;
-        }
-
-        var options: Options = .{
-            .command = std.meta.stringToEnum(Command, args[1]) orelse return error.Usage,
-        };
-
-        var operands: std.ArrayList([]const u8) = .empty;
-        var i: usize = 2;
-        while (i < args.len) : (i += 1) {
-            const arg: []const u8 = args[i];
-            if (is(arg, "-y") or is(arg, "--yes")) {
-                options.yes = true;
-            } else if (is(arg, "--verify")) {
-                options.verify = true;
-            } else if (is(arg, "--replace")) {
-                options.replace = true;
-            } else if (is(arg, "--no-relay")) {
-                options.relay = null;
-            } else if (is(arg, "-o") or is(arg, "--output")) {
-                options.output = try value(args, &i);
-            } else if (is(arg, "--to")) {
-                options.to = try value(args, &i);
-            } else if (is(arg, "--name")) {
-                options.name = try value(args, &i);
-            } else if (is(arg, "--code")) {
-                options.code_only = true;
-            } else if (is(arg, "--ticket")) {
-                options.ticket = true;
-            } else if (is(arg, "--nearby")) {
-                options.nearby = true;
-            } else if (is(arg, "--text")) {
-                options.text = try value(args, &i);
-            } else if (is(arg, "--mailbox")) {
-                options.mailbox = try value(args, &i);
-            } else if (is(arg, "--transit")) {
-                options.relay = try value(args, &i);
-            } else if (std.mem.startsWith(u8, arg, "-") and arg.len > 1) {
-                return error.Usage;
-            } else {
-                try operands.append(arena, arg);
-            }
-        }
-
-        options.operands = operands.items;
-        const has_path = options.operands.len != 0;
-        const has_text = options.text != null;
-        for (options.operands) |operand| {
-            const streams = std.mem.eql(u8, operand, "-");
-            const code_only = options.command == .send and options.operands.len == 1 and
-                options.to == null and !options.ticket and !options.verify;
-            if (streams and !code_only) {
-                return error.Usage;
-            }
-        }
-        if (options.command == .send and has_path == has_text) {
-            return error.Usage;
-        }
-        if (options.command == .receive and (has_text or options.operands.len > 1)) {
-            return error.Usage;
-        }
-        if (options.command == .pair and (has_text or options.operands.len > 1)) {
-            return error.Usage;
-        }
-        if (options.command == .contacts and has_text) {
-            return error.Usage;
-        }
-        const bare = options.command == .nearby or options.command == .doctor;
-        if (bare and (has_text or has_path)) {
-            return error.Usage;
-        }
-        const transfers = options.command == .send or options.command == .receive;
-        const takes_code = transfers and options.to == null and !options.nearby;
-        if (options.code_only and !takes_code) {
-            return error.Usage;
-        }
-        const alone = options.command == .send and options.to == null and !options.code_only;
-        if (options.ticket and !alone) {
-            return error.Usage;
-        }
-        if (options.to != null and options.command != .send) {
-            return error.Usage;
-        }
-        if (options.pipes() and (options.command != .receive or options.nearby)) {
-            return error.Usage;
-        }
-        if (options.nearby and (options.command != .receive or has_path)) {
-            return error.Usage;
-        }
-
-        return options;
-    }
-
-    fn is(arg: []const u8, name: []const u8) bool {
-        return std.mem.eql(u8, arg, name);
-    }
-
-    fn value(args: []const [:0]const u8, i: *usize) error{Usage}![]const u8 {
-        i.* += 1;
-        if (i.* >= args.len) {
-            return error.Usage;
-        }
-        return args[i.*];
-    }
-};
+const Options = command_line.Options;
+const usage = command_line.usage;
 
 pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
@@ -218,7 +63,7 @@ pub fn main(init: std.process.Init) !u8 {
                 .name = options.name,
                 .environment = init.environ_map,
             }, .{
-                .directory = options.output,
+                .directory = options.directory(),
                 .replace = options.replace,
                 .yes = options.yes,
             })
@@ -226,6 +71,7 @@ pub fn main(init: std.process.Init) !u8 {
             receive(console, arena, options, init.environ_map),
         .pair => pair(console, arena, options, init.environ_map),
         .contacts => manageContacts(console, arena, options, init.environ_map),
+        .inbox => keepInbox(console, init.gpa, arena, options, init.environ_map),
         .doctor => diagnose(console, arena, options, init.environ_map),
         .nearby => nearby.list(console, arena, .{
             .name = options.name,
@@ -283,6 +129,31 @@ fn manageContacts(
 ) !void {
     const config = try contacts.directory(arena, environment);
     try contacts.manage(console, arena, config, options.operands);
+}
+
+fn keepInbox(
+    console: Console,
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    options: Options,
+    environment: *const std.process.Environ.Map,
+) !void {
+    const relay = if (options.relay) |text| try transit.Endpoint.parse(text) else null;
+    const target = options.output orelse downloads: {
+        const home = environment.get("HOME") orelse
+            environment.get("USERPROFILE") orelse
+            return error.NoInboxDirectory;
+        break :downloads try std.fs.path.join(arena, &.{ home, "Downloads", "Saltus" });
+    };
+
+    const config = try contacts.directory(arena, environment);
+    try contacts.inbox(console, gpa, config, transit.usesPublicRelays(relay), .{
+        .directory = target,
+        .state_directory = try stateDirectory(arena, environment),
+        .replace = options.replace,
+        .yes = false,
+        .unattended = true,
+    });
 }
 
 fn diagnose(
@@ -433,19 +304,19 @@ fn receive(
                 .name = options.name,
                 .environment = environment,
             }),
-            .directory = options.output,
+            .directory = options.directory(),
             .replace = options.replace,
         };
         const reachable: race.Reachable = .{
             .config = config,
             .use_relays = transit.usesPublicRelays(relay),
-            .book = try .load(io, arena, config),
+            .paired = (try books.Book.load(io, arena, config)).contacts.items.len != 0,
         };
         switch (try race.receive(console, arena, nearby_options, reachable, &code_buffer)) {
             .code => |typed| break :code typed,
             .nearby => return,
             .contact => |offered| return contacts.receive(console, arena, offered, .{
-                .directory = options.output,
+                .directory = options.directory(),
                 .state_directory = try stateDirectory(arena, environment),
                 .replace = options.replace,
                 .yes = options.yes,
@@ -459,7 +330,7 @@ fn receive(
         }
         const use_relays = transit.usesPublicRelays(relay);
         return tickets.receive(console, arena, use_relays, code, .{
-            .directory = options.output,
+            .directory = options.directory(),
             .state_directory = try stateDirectory(arena, environment),
             .replace = options.replace,
             .yes = options.yes,
@@ -529,7 +400,7 @@ fn receive(
         if (options.pipes()) {
             try incoming.pipe(io, &session, relay, &meter);
         } else {
-            try incoming.accept(io, &session, options.output, options.replace, relay, &meter);
+            try incoming.accept(io, &session, options.directory(), options.replace, relay, &meter);
         }
         session.mood = .happy;
         std.log.info("received", .{});
@@ -537,7 +408,7 @@ fn receive(
     }
 
     const target: chunks.Target = .{
-        .directory = options.output,
+        .directory = options.directory(),
         .state_directory = try stateDirectory(arena, environment),
         .replace = options.replace,
     };
@@ -605,7 +476,9 @@ fn describe(err: anyerror) []const u8 {
         error.TooManyPaths => "too many paths; put them in a folder and send that",
         error.UnknownContact => "no contact has that name; see saltus contacts",
         error.NameTaken => "that name is already in use",
-        error.UnknownContactsCommand => "use saltus contacts [rm <name> | rename <name> <new name>]",
+        error.UnknownContactsCommand => "use saltus contacts [rm | rename | allow | ask] <name>",
+        error.InvalidSize => "a size looks like 500MB or 2GiB",
+        error.NoInboxDirectory => "set HOME, or say where with -o",
         error.NotPairing => "the other side is not running saltus pair",
         error.IrohUnavailable => "this needs iroh, which is unavailable",
         error.InvalidTicket => "that ticket is damaged or incomplete",
