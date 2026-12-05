@@ -74,7 +74,13 @@ const Version = struct {
     }
 };
 
+pub const Pairing = struct {
+    name: []const u8,
+    id: []const u8,
+};
+
 pub const Message = struct {
+    pair: ?Pairing = null,
     offer: ?Offer = null,
     answer: ?Answer = null,
     transit: ?transit.Info = null,

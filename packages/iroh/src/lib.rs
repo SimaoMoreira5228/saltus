@@ -3,8 +3,10 @@ use std::ptr;
 use std::slice;
 use std::time::Duration;
 
+use iroh::address_lookup::{DnsAddressLookup, PkarrPublisher};
 use iroh::endpoint::{Connection, RecvStream, SendStream, presets};
-use iroh::{Endpoint, EndpointAddr, RelayMode};
+use iroh::{Endpoint, EndpointAddr, RelayMode, SecretKey};
+use iroh_mdns_address_lookup::MdnsAddressLookup;
 use tokio::runtime::Runtime;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -14,6 +16,7 @@ const FAILED: i32 = -1;
 const CANCELED: i32 = -2;
 const ONLINE_TIMEOUT: Duration = Duration::from_secs(5);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+const STREAM_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct Iroh {
     runtime: Runtime,
@@ -26,7 +29,8 @@ struct Iroh {
 }
 
 impl Iroh {
-    fn open(use_relays: bool) -> Option<Self> {
+    // SECURITY: only a long-term key is announced or looked up; throwaway keys stay unlisted.
+    fn open(use_relays: bool, long_term: Option<SecretKey>) -> Option<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -38,10 +42,32 @@ impl Iroh {
         } else {
             RelayMode::Disabled
         };
-        let builder = Endpoint::builder(presets::Minimal)
+        let mut builder = Endpoint::builder(presets::Minimal)
             .relay_mode(relay_mode)
             .alpns(vec![ALPN.to_vec()]);
-        let endpoint = runtime.block_on(builder.bind()).ok()?;
+
+        let findable = long_term.is_some();
+        if let Some(key) = long_term {
+            builder = builder.secret_key(key);
+            if use_relays {
+                builder = builder
+                    .address_lookup(PkarrPublisher::n0_dns())
+                    .address_lookup(DnsAddressLookup::n0_dns());
+            }
+        }
+
+        let endpoint = runtime.block_on(async {
+            let endpoint = builder.bind().await.ok()?;
+
+            // NOTE: a network without multicast still has the other ways of finding a peer.
+            if findable
+                && let Ok(mdns) = MdnsAddressLookup::builder().build(endpoint.id())
+                && let Ok(lookups) = endpoint.address_lookup()
+            {
+                lookups.add(mdns);
+            }
+            Some(endpoint)
+        })?;
 
         Some(Self {
             runtime,
@@ -70,13 +96,20 @@ impl Iroh {
         *self.receive.lock().await = Some(receive);
     }
 
+    // SECURITY: asking again turns the previous peer away, and one that opens no stream cannot
+    // keep others waiting for ever.
     async fn accept(&self) -> Option<()> {
+        if let Some(refused) = self.connection.lock().await.take() {
+            refused.close(1u32.into(), b"refused");
+        }
+
         loop {
             let incoming = self.endpoint.accept().await?;
             let Ok(connection) = incoming.await else {
                 continue;
             };
-            let Ok((send, receive)) = connection.accept_bi().await else {
+            let stream = tokio::time::timeout(STREAM_TIMEOUT, connection.accept_bi()).await;
+            let Ok(Ok((send, receive))) = stream else {
                 continue;
             };
 
@@ -114,8 +147,10 @@ impl Iroh {
 // SECURITY: the contract is `saltus_iroh.h`: handles come from `open`, buffers hold what their
 // lengths say, only `cancel` may run beside another call, and nothing follows `close`.
 #[unsafe(no_mangle)]
-extern "C" fn saltus_iroh_open(use_relays: bool) -> *mut Iroh {
-    match Iroh::open(use_relays) {
+extern "C" fn saltus_iroh_open(use_relays: bool, secret_key: *const [u8; 32]) -> *mut Iroh {
+    let long_term = unsafe { secret_key.as_ref() }.map(SecretKey::from_bytes);
+
+    match Iroh::open(use_relays, long_term) {
         Some(iroh) => Box::into_raw(Box::new(iroh)),
         None => ptr::null_mut(),
     }
@@ -197,6 +232,23 @@ unsafe extern "C" fn saltus_iroh_write(iroh: *const Iroh, data: *const u8, lengt
     });
 
     written.map_or_else(|code| code, |()| 0)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn saltus_iroh_remote(iroh: *const Iroh, out: *mut [u8; 32]) -> i32 {
+    let iroh = unsafe { &*iroh };
+
+    iroh.runtime.block_on(async {
+        match iroh.connection.lock().await.as_ref() {
+            Some(connection) => {
+                unsafe {
+                    out.write(*connection.remote_id().as_bytes());
+                }
+                0
+            }
+            None => FAILED,
+        }
+    })
 }
 
 #[unsafe(no_mangle)]

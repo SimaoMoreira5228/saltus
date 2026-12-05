@@ -62,7 +62,7 @@ pub const Channel = struct {
         }
 
         const link = try route.connect(io, peer.?);
-        return init(io, session, link, .sender);
+        return open(io, session.arena, session.transitKey(), link, .sender);
     }
 
     pub fn accept(
@@ -90,18 +90,23 @@ pub const Channel = struct {
         try session.send(.{ .answer = sessions.Answer{ .file_ack = "ok" } });
 
         const link = try route.connect(io, peer);
-        return init(io, session, link, .receiver);
+        return open(io, session.arena, session.transitKey(), link, .receiver);
     }
 
     pub fn close(channel: *Channel) void {
         channel.link.close(channel.io);
     }
 
-    fn init(io: Io, session: *Session, link: transit.Link, role: transit.Role) !*Channel {
+    // NOTE: takes ownership of `link`; `key` is a secret only the two ends of it have.
+    pub fn open(
+        io: Io,
+        arena: std.mem.Allocator,
+        key: keys.Key,
+        link: transit.Link,
+        role: transit.Role,
+    ) !*Channel {
         errdefer link.close(io);
 
-        const arena = session.arena;
-        const key = session.transitKey();
         const sender_key = keys.derive(key, "transit_record_sender_key");
         const receiver_key = keys.derive(key, "transit_record_receiver_key");
 

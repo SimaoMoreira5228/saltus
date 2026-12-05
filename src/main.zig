@@ -12,6 +12,10 @@ const Meter = @import("transfer/meter.zig").Meter;
 const receiving = @import("transfer/receive.zig");
 const sending = @import("transfer/send.zig");
 const codes = @import("wormhole/code.zig");
+const contacts = @import("contacts.zig");
+const books = @import("contacts/book.zig");
+const pairing = @import("contacts/pair.zig");
+const identities = @import("contacts/identity.zig");
 const keys = @import("wormhole/keys.zig");
 const sessions = @import("wormhole/session.zig");
 const transit = @import("wormhole/transit.zig");
@@ -22,10 +26,12 @@ const usage =
     \\usage:
     \\  saltus send <files or folders>          code, or pick a nearby device
     \\  saltus send --text <message>
-    \\  saltus send --to <name|ip[:port]> <files or folders | --text message>
+    \\  saltus send --to <contact|nearby name|ip[:port]> <files or folders | --text message>
     \\  saltus receive [code]                   no code: type one, or accept a nearby device
     \\  saltus receive --nearby
     \\  saltus nearby
+    \\  saltus pair [code]                      make a contact, once, with a code
+    \\  saltus contacts [rm <name> | rename <name> <new name>]
     \\
     \\options:
     \\  --code                  wormhole code only, without nearby devices
@@ -40,7 +46,7 @@ const usage =
     \\
 ;
 
-const Command = enum { send, receive, nearby };
+const Command = enum { send, receive, nearby, pair, contacts };
 
 const Options = struct {
     command: Command,
@@ -110,10 +116,17 @@ const Options = struct {
         if (options.command == .receive and (has_text or options.operands.len > 1)) {
             return error.Usage;
         }
+        if (options.command == .pair and (has_text or options.operands.len > 1)) {
+            return error.Usage;
+        }
+        if (options.command == .contacts and has_text) {
+            return error.Usage;
+        }
         if (options.command == .nearby and (has_text or has_path)) {
             return error.Usage;
         }
-        const takes_code = options.command != .nearby and options.to == null and !options.nearby;
+        const transfers = options.command == .send or options.command == .receive;
+        const takes_code = transfers and options.to == null and !options.nearby;
         if (options.code_only and !takes_code) {
             return error.Usage;
         }
@@ -163,10 +176,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     const result = switch (options.command) {
         .send => if (options.to) |target|
-            nearby.send(console, arena, .{
-                .name = options.name,
-                .environment = init.environ_map,
-            }, target, content(options))
+            sendTo(console, arena, options, init.environ_map, target)
         else
             send(console, arena, options, init.environ_map),
         .receive => if (options.nearby)
@@ -180,6 +190,8 @@ pub fn main(init: std.process.Init) !u8 {
             })
         else
             receive(console, arena, options, init.environ_map),
+        .pair => pair(console, arena, options, init.environ_map),
+        .contacts => manageContacts(console, arena, options, init.environ_map),
         .nearby => nearby.list(console, arena, .{
             .name = options.name,
             .environment = init.environ_map,
@@ -191,6 +203,79 @@ pub fn main(init: std.process.Init) !u8 {
     };
 
     return 0;
+}
+
+// NOTE: a contact's name wins over a nearby device that calls itself the same.
+fn sendTo(
+    console: Console,
+    arena: std.mem.Allocator,
+    options: Options,
+    environment: *const std.process.Environ.Map,
+    target: []const u8,
+) !void {
+    const config = try contacts.directory(arena, environment);
+    const book: books.Book = try .load(console.io, arena, config);
+    if (book.named(target)) |found| {
+        const relay = if (options.relay) |text| try transit.Endpoint.parse(text) else null;
+        const source: sending.Source = if (options.text) |text|
+            .{ .text = text }
+        else
+            try .fromPaths(console.io, arena, options.operands);
+        const use_relays = transit.usesPublicRelays(relay);
+        return contacts.send(console, arena, config, book.contacts.items[found], use_relays, source);
+    }
+
+    try nearby.send(console, arena, .{
+        .name = options.name,
+        .environment = environment,
+    }, target, content(options));
+}
+
+fn manageContacts(
+    console: Console,
+    arena: std.mem.Allocator,
+    options: Options,
+    environment: *const std.process.Environ.Map,
+) !void {
+    const config = try contacts.directory(arena, environment);
+    try contacts.manage(console, arena, config, options.operands);
+}
+
+// SECURITY: a contact is lasting, so both sides compare verifiers and `--yes` does not answer.
+fn pair(
+    console: Console,
+    arena: std.mem.Allocator,
+    options: Options,
+    environment: *const std.process.Environ.Map,
+) !void {
+    const io = console.io;
+    const config = try contacts.directory(arena, environment);
+    const identity: identities.Identity = try .load(io, arena, config);
+    var book: books.Book = try .load(io, arena, config);
+
+    var session: sessions.Session = undefined;
+    if (options.operands.len == 1) {
+        try session.join(io, arena, options.mailbox, options.operands[0]);
+    } else {
+        try session.create(io, arena, options.mailbox, codes.default_word_count);
+    }
+    defer session.close();
+    if (options.operands.len == 0) {
+        try console.say("code: {s}", .{session.code});
+        try console.say("on the other side: saltus pair {s}", .{session.code});
+    }
+    try session.establish();
+    try compareVerifiers(console, &session);
+
+    const name = try pairing.exchange(&session, &book, .{
+        .name = try nearby.alias(arena, .{
+            .name = options.name,
+            .environment = environment,
+        }),
+        .id = &identity.id,
+    });
+    session.mood = .happy;
+    try console.say("paired with {f}", .{sessions.printable(name)});
 }
 
 fn content(options: Options) nearby.Content {
@@ -278,6 +363,7 @@ fn receive(
     const code = if (options.operands.len == 1)
         options.operands[0]
     else if (listens) code: {
+        const config = try contacts.directory(arena, environment);
         const nearby_options: listening.Options = .{
             .alias = try nearby.alias(arena, .{
                 .name = options.name,
@@ -286,7 +372,21 @@ fn receive(
             .directory = options.output,
             .replace = options.replace,
         };
-        break :code try race.receive(console, arena, nearby_options, &code_buffer) orelse return;
+        const reachable: race.Reachable = .{
+            .config = config,
+            .use_relays = transit.usesPublicRelays(relay),
+            .book = try .load(io, arena, config),
+        };
+        switch (try race.receive(console, arena, nearby_options, reachable, &code_buffer)) {
+            .code => |typed| break :code typed,
+            .nearby => return,
+            .contact => |offered| return contacts.receive(console, arena, offered, .{
+                .directory = options.output,
+                .state_directory = try stateDirectory(arena, environment),
+                .replace = options.replace,
+                .yes = options.yes,
+            }),
+        }
     } else try code_prompt.read(io, console.input, console.output, &code_buffer);
 
     var session: sessions.Session = undefined;
@@ -403,6 +503,12 @@ fn describe(err: anyerror) []const u8 {
         error.UnsupportedSource => "only files and folders can be sent",
         error.DuplicateName => "two of the paths have the same name",
         error.TooManyPaths => "too many paths; put them in a folder and send that",
+        error.UnknownContact => "no contact has that name; see saltus contacts",
+        error.NameTaken => "that name is already in use",
+        error.UnknownContactsCommand => "use saltus contacts [rm <name> | rename <name> <new name>]",
+        error.NotPairing => "the other side is not running saltus pair",
+        error.IrohUnavailable => "contacts need iroh, which is unavailable",
+        error.NoConfigDirectory => "set HOME or XDG_CONFIG_HOME so contacts can be kept",
         error.DeviceNotFound => "no nearby device has that name; try saltus nearby",
         error.FingerprintMismatch => "the device did not present the certificate it announced",
         error.MulticastUnavailable => "this network does not allow discovery; use --to <ip>",
@@ -417,6 +523,8 @@ fn describe(err: anyerror) []const u8 {
 
 test {
     _ = nearby;
+    _ = contacts;
+    _ = books;
     _ = race;
     _ = receiving;
     _ = sending;

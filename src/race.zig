@@ -2,6 +2,9 @@ const std = @import("std");
 
 const code_prompt = @import("code_prompt.zig");
 const Console = @import("console.zig").Console;
+const contacts = @import("contacts.zig");
+const books = @import("contacts/book.zig");
+const direct = @import("contacts/direct.zig");
 const Client = @import("localsend/client.zig").Client;
 const discovery = @import("localsend/discovery.zig");
 const protocol = @import("localsend/protocol.zig");
@@ -10,6 +13,7 @@ const sending = @import("localsend/send.zig");
 const tls = @import("localsend/tls.zig");
 const nearby = @import("nearby.zig");
 const Meter = @import("transfer/meter.zig").Meter;
+const iroh = @import("wormhole/iroh.zig");
 const sessions = @import("wormhole/session.zig");
 
 const Io = std.Io;
@@ -93,6 +97,20 @@ const GatedPrompt = struct {
 const Waiting = union(enum) {
     code: anyerror![]const u8,
     offer: Io.Cancelable!void,
+    contact: anyerror!direct.Offered,
+};
+
+// NOTE: where contacts can reach this install; without any, nothing listens for them.
+pub const Reachable = struct {
+    config: []const u8,
+    use_relays: bool,
+    book: books.Book,
+};
+
+pub const Received = union(enum) {
+    code: []const u8,
+    contact: direct.Offered,
+    nearby,
 };
 
 // SECURITY: `--yes` never reaches here, as anyone on the network can make a nearby offer.
@@ -100,8 +118,9 @@ pub fn receive(
     console: Console,
     arena: std.mem.Allocator,
     options: receiving.Options,
+    reachable: ?Reachable,
     code_buffer: []u8,
-) !?[]const u8 {
+) !Received {
     const io = console.io;
     var gate: Gate = .{ .io = io };
     const prompt: GatedPrompt = .{
@@ -113,7 +132,8 @@ pub fn receive(
     var listener: receiving.Listener(GatedPrompt) = undefined;
     listener.open(io, arena, options, prompt, &meter) catch |err| {
         std.log.warn("nearby devices are unavailable: {t}", .{err});
-        return try code_prompt.read(io, console.input, console.output, code_buffer);
+        const typed = try code_prompt.read(io, console.input, console.output, code_buffer);
+        return .{ .code = typed };
     };
     defer listener.close();
 
@@ -127,10 +147,25 @@ pub fn receive(
             }
         };
 
+        const endpoint = if (reachable) |own| listenForContacts(io, arena, own) else null;
+        var contact_won = false;
+        defer if (endpoint) |idle| {
+            if (!contact_won) {
+                idle.close();
+            }
+        };
+
         {
-            var results: [2]Waiting = undefined;
+            var results: [3]Waiting = undefined;
             var select: Io.Select(Waiting) = .init(io, &results);
             defer select.cancelDiscard();
+
+            // NOTE: runs before the cancel above, which cannot reach a task blocked inside iroh.
+            defer if (endpoint) |idle| {
+                if (!contact_won) {
+                    idle.cancel();
+                }
+            };
 
             try select.concurrent(.code, code_prompt.read, .{
                 io,
@@ -139,9 +174,24 @@ pub fn receive(
                 code_buffer,
             });
             try select.concurrent(.offer, Io.Event.wait, .{ &gate.offered, io });
+            if (endpoint) |waiting| {
+                try select.concurrent(.contact, direct.await, .{
+                    io,
+                    arena,
+                    waiting,
+                    &reachable.?.book,
+                });
+            }
+
             switch (try select.await()) {
-                .code => |typed| return try typed,
+                .code => |typed| return .{ .code = try typed },
                 .offer => |offered| try offered,
+                .contact => |arrived| {
+                    const offered = try arrived;
+                    contact_won = true;
+                    try console.say("", .{});
+                    return .{ .contact = offered };
+                },
             }
         }
 
@@ -155,8 +205,19 @@ pub fn receive(
         };
 
         std.log.info("received", .{});
+        return .nearby;
+    }
+}
+
+fn listenForContacts(io: Io, arena: std.mem.Allocator, own: Reachable) ?*iroh.Endpoint {
+    if (!iroh.enabled or own.book.contacts.items.len == 0) {
         return null;
     }
+
+    return contacts.openEndpoint(io, arena, own.config, own.use_relays) catch |err| {
+        std.log.warn("contacts cannot reach this device: {t}", .{err});
+        return null;
+    };
 }
 
 fn discard(outcome: Outcome) void {

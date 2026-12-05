@@ -380,6 +380,88 @@ def receive_from_either(clients, root):
     assert filecmp.cmp(source, output / source.name, shallow=False)
 
 
+def pair_and_send(clients, root):
+    mailbox = clients.saltus_options[:2]
+    homes = {name: root / f"config {name}" for name in ("desk", "laptop")}
+    environments = {
+        name: {**os.environ, "XDG_CONFIG_HOME": str(home)} for name, home in homes.items()
+    }
+
+    def saltus(owner, *arguments, **options):
+        return subprocess.Popen(
+            [clients.saltus_command, *arguments],
+            env=environments[owner],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            **options,
+        )
+
+    first = saltus("desk", "pair", "--name", "desk", *mailbox)
+    try:
+        code = first.stdout.readline().removeprefix("code: ").strip()
+        second = saltus("laptop", "pair", code, "--name", "laptop", *mailbox)
+        try:
+            first.stdin.write("y\n")
+            first.stdin.flush()
+            _, second_errors = second.communicate("y\n", timeout=TIMEOUT)
+            _, first_errors = first.communicate(timeout=TIMEOUT)
+        finally:
+            second.kill()
+    finally:
+        first.kill()
+    assert first.returncode == 0 and second.returncode == 0, first_errors + second_errors
+
+    source = root / "to a contact.bin"
+    source.write_bytes(os.urandom(300000))
+
+    def deliver(sender_name, output, answer, fails=False):
+        output.mkdir()
+        previous = os.environ["XDG_CONFIG_HOME"] if "XDG_CONFIG_HOME" in os.environ else None
+        os.environ["XDG_CONFIG_HOME"] = str(homes["laptop"])
+        receiving = Terminal(
+            [clients.saltus_command, "receive", "--no-relay", "--output", str(output), *mailbox]
+        )
+        if previous is None:
+            del os.environ["XDG_CONFIG_HOME"]
+        else:
+            os.environ["XDG_CONFIG_HOME"] = previous
+
+        try:
+            receiving.wait_for("code: ")
+            sending = saltus(sender_name, "send", "--to", "laptop", "--no-relay", str(source))
+            try:
+                if answer is None:
+                    _, errors = sending.communicate(timeout=TIMEOUT)
+                    assert sending.returncode, errors
+                    assert "accept?" not in receiving.text, receiving.text
+                    assert not list(output.iterdir())
+                    return
+                receiving.wait_for(r"from desk \(contact\)(?s:.*)accept\? ")
+                receiving.type(f"{answer}\n")
+                assert bool(receiving.finish()) == fails, receiving.text
+                _, errors = sending.communicate(timeout=TIMEOUT)
+                assert bool(sending.returncode) == fails, errors
+            finally:
+                sending.kill()
+        finally:
+            receiving.kill()
+
+    stranger = root / "config stranger"
+    (stranger / "saltus").mkdir(parents=True)
+    known = (homes["desk"] / "saltus" / "contacts.json").read_text()
+    (stranger / "saltus" / "contacts.json").write_text(known)
+    environments["stranger"] = {**os.environ, "XDG_CONFIG_HOME": str(stranger)}
+    deliver("stranger", root / "from a stranger", None, fails=True)
+
+    deliver("desk", root / "declined by contact", "n", fails=True)
+    assert not list((root / "declined by contact").iterdir())
+
+    deliver("desk", root / "from contact", "y")
+    assert filecmp.cmp(source, root / "from contact" / source.name, shallow=False)
+
+
 def make_inputs(root):
     big = root / "big file ç.bin"
     big.write_bytes(os.urandom(3 * 1024 * 1024 + 7))
@@ -438,6 +520,9 @@ def run_cases(clients, root):
 
     receive_from_either(clients, root)
     print("ok  receive takes a typed code or a nearby offer, which --yes does not accept")
+
+    pair_and_send(clients, root)
+    print("ok  paired contacts send to each other without a code")
 
     compare_verifiers(clients, root)
     print("ok  verifiers match and can stop a transfer")

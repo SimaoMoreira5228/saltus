@@ -15,13 +15,18 @@ pub const Endpoint = struct {
     read_buffer: [64 * 1024]u8,
     write_buffer: [256]u8,
 
-    pub fn open(arena: std.mem.Allocator, use_relays: bool) !*Endpoint {
+    // NOTE: with a `secret_key` the endpoint can be found by its public key, without an address.
+    pub fn open(
+        arena: std.mem.Allocator,
+        use_relays: bool,
+        secret_key: ?*const [32]u8,
+    ) !*Endpoint {
         if (!enabled) {
             return error.IrohUnavailable;
         }
 
         const endpoint = try arena.create(Endpoint);
-        endpoint.handle = c.saltus_iroh_open(use_relays) orelse return error.IrohUnavailable;
+        endpoint.handle = c.saltus_iroh_open(use_relays, @ptrCast(secret_key)) orelse return error.IrohUnavailable;
         endpoint.reader = .{
             .vtable = &.{ .stream = read },
             .buffer = &endpoint.read_buffer,
@@ -60,6 +65,16 @@ pub const Endpoint = struct {
             unreachable;
         }
         try check(c.saltus_iroh_connect(endpoint.raw(), peer.ptr, peer.len));
+    }
+
+    pub fn remote(endpoint: *Endpoint) ![32]u8 {
+        if (!enabled) {
+            unreachable;
+        }
+
+        var key: [32]u8 = undefined;
+        try check(c.saltus_iroh_remote(endpoint.raw(), &key));
+        return key;
     }
 
     pub fn relayed(endpoint: *Endpoint) bool {

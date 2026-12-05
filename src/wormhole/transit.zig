@@ -415,15 +415,16 @@ pub fn openIroh(arena: std.mem.Allocator, relay: ?Endpoint) ?*iroh.Endpoint {
         return null;
     }
 
-    const public = Endpoint.parse(public_relay) catch unreachable;
-    const uses_public = if (relay) |own|
-        own.port == public.port and std.mem.eql(u8, own.host, public.host)
-    else
-        false;
-    return iroh.Endpoint.open(arena, uses_public) catch |err| {
+    return iroh.Endpoint.open(arena, usesPublicRelays(relay), null) catch |err| {
         std.log.warn("iroh is unavailable: {t}", .{err});
         return null;
     };
+}
+
+pub fn usesPublicRelays(relay: ?Endpoint) bool {
+    const public = Endpoint.parse(public_relay) catch unreachable;
+    const own = relay orelse return false;
+    return own.port == public.port and std.mem.eql(u8, own.host, public.host);
 }
 
 fn sendGo(io: Io, link: Link) !void {

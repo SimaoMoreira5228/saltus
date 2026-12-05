@@ -7,7 +7,9 @@
 
 typedef struct saltus_iroh saltus_iroh;
 
-saltus_iroh *saltus_iroh_open(bool use_relays);
+// NOTE: `secret_key` and `out` are 32 bytes; translate-c loses `const` on array pointers.
+
+saltus_iroh *saltus_iroh_open(bool use_relays, const uint8_t *secret_key);
 
 intptr_t saltus_iroh_address(saltus_iroh *iroh, uint8_t *out, size_t capacity);
 
@@ -18,6 +20,8 @@ int saltus_iroh_connect(saltus_iroh *iroh, const uint8_t *address, size_t length
 intptr_t saltus_iroh_read(saltus_iroh *iroh, uint8_t *out, size_t capacity);
 
 int saltus_iroh_write(saltus_iroh *iroh, const uint8_t *data, size_t length);
+
+int saltus_iroh_remote(saltus_iroh *iroh, uint8_t *out);
 
 bool saltus_iroh_relayed(saltus_iroh *iroh);
 
