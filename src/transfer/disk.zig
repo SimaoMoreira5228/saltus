@@ -151,3 +151,23 @@ pub fn check(status: anytype, failure: *const bale.bale_error) !void {
     std.log.err("{s}", .{failure.message});
     return error.BaleFailed;
 }
+
+// SECURITY: an offered name is a single path component; bale then applies the rest of its rules.
+pub fn entryName(arena: std.mem.Allocator, name: []const u8) ![:0]const u8 {
+    const reserved = std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..");
+    if (name.len == 0 or reserved or std.mem.indexOfAny(u8, name, "/\\\x00") != null) {
+        return error.UnsafeName;
+    }
+
+    return arena.dupeSentinel(u8, name, 0);
+}
+
+test "offered names stay inside the destination" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    for ([_][]const u8{ "", ".", "..", "../x", "a/b", "a\\b", "/etc" }) |name| {
+        try std.testing.expectError(error.UnsafeName, entryName(arena.allocator(), name));
+    }
+    try std.testing.expectEqualStrings("..foto.jpg", try entryName(arena.allocator(), "..foto.jpg"));
+}

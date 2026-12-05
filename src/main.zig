@@ -209,18 +209,12 @@ fn receive(
             return;
         },
         .chunks => {
-            const target: chunks.Target = .{
-                .directory = options.output,
-                .state_directory = try stateDirectory(arena, environment),
-                .replace = options.replace,
-            };
-            const peer = incoming.peer.?;
-            const channel: *Channel = try .accept(io, &session, peer, relay);
-            defer channel.close();
-
-            try receiveChunks(console, arena, options, channel, target);
-            session.mood = .happy;
-            return;
+            const offered = incoming.offer.bale.?;
+            try console.say("{f}, {Bi:.1}, entries: {d}", .{
+                sessions.printable(offered.name),
+                offered.bytes,
+                offered.entries,
+            });
         },
         .file => {
             const file = incoming.offer.file.?;
@@ -242,33 +236,25 @@ fn receive(
     }
 
     var meter: Meter = try .init(io);
-    try incoming.accept(io, &session, options.output, options.replace, relay, &meter);
+    if (incoming.kind != .chunks) {
+        try incoming.accept(io, &session, options.output, options.replace, relay, &meter);
+        session.mood = .happy;
+        std.log.info("received", .{});
+        return;
+    }
+
+    const target: chunks.Target = .{
+        .directory = options.output,
+        .state_directory = try stateDirectory(arena, environment),
+        .replace = options.replace,
+    };
+    const channel: *Channel = try .accept(io, &session, incoming.peer.?, relay);
+    defer channel.close();
+
+    const offered = incoming.offer.bale.?;
+    const report = try chunks.accept(io, arena, channel, offered, target, &meter);
 
     session.mood = .happy;
-    std.log.info("received", .{});
-}
-
-fn receiveChunks(
-    console: Console,
-    arena: std.mem.Allocator,
-    options: Options,
-    channel: *Channel,
-    target: chunks.Target,
-) !void {
-    const offered: chunks.Offered = try .receive(arena, channel);
-    for (offered.names) |name| {
-        try console.say("{f}", .{sessions.printable(name)});
-    }
-    try console.say("{d} files, {Bi:.1}", .{ offered.files, offered.bytes });
-
-    if (!try confirmed(console, options)) {
-        try chunks.reject(channel);
-        return error.Rejected;
-    }
-
-    var meter: Meter = try .init(console.io);
-    const report = try chunks.accept(console.io, arena, channel, offered, target, &meter);
-
     std.log.info("received {Bi:.1}, {Bi:.1} already here", .{
         report.received_bytes,
         report.reused_bytes,
@@ -310,6 +296,7 @@ fn describe(err: anyerror) []const u8 {
         error.EndOfStream, error.ReadFailed, error.WriteFailed => "the connection was lost",
         error.NoStateDirectory => "set HOME or XDG_STATE_HOME so transfers can resume",
         error.UnsupportedSource => "only files and folders can be sent",
+        error.OfferMismatch => "the sender's files do not match what was offered",
         error.BaleFailed, error.PeerFailed, error.MailboxRefused => "transfer failed",
         else => @errorName(err),
     };
@@ -319,6 +306,7 @@ test {
     _ = receiving;
     _ = sending;
     _ = chunks;
+    _ = @import("transfer/disk.zig");
     _ = @import("transfer/meter.zig");
     _ = codes;
     _ = sessions;

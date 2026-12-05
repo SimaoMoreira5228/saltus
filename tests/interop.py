@@ -129,6 +129,36 @@ def resume_and_reuse(clients, root):
     print("ok  saltus -> saltus: sends only what changed")
 
 
+def decline_before_connecting(clients, root):
+    source = root / "declined.bin"
+    source.write_bytes(b"x" * 1000)
+    sending = subprocess.Popen(
+        clients.send("saltus", None, str(source), text=False),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        code = sending.stdout.readline().removeprefix("code: ").strip()
+        command = clients.receive("saltus", code, root / "declined")
+        command.remove("--yes")
+        received = subprocess.run(
+            command,
+            input="n\n",
+            capture_output=True,
+            text=True,
+            timeout=TIMEOUT,
+        )
+        _, sent_err = sending.communicate(timeout=TIMEOUT)
+    finally:
+        sending.kill()
+
+    assert sending.returncode and received.returncode, "a declined offer succeeded"
+    assert "declined.bin" in received.stdout, received.stdout
+    assert "connected" not in sent_err + received.stderr, sent_err + received.stderr
+    assert not (root / "declined").exists()
+
+
 def reject_wrong_code(clients, receiver, output):
     sending = subprocess.Popen(
         clients.send("saltus", None, "secret", text=True),
@@ -199,6 +229,9 @@ def run_cases(clients, root):
         print(f"ok  {name}: folder")
 
     resume_and_reuse(clients, root)
+
+    decline_before_connecting(clients, root)
+    print("ok  saltus -> saltus: declining connects nothing")
 
     for receiver in ("saltus", "wormhole"):
         reject_wrong_code(clients, receiver, root)

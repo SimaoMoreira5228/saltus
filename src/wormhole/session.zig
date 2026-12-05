@@ -24,7 +24,11 @@ pub const DirectoryOffer = struct {
     numfiles: u64,
 };
 
-pub const BaleOffer = struct {};
+pub const BaleOffer = struct {
+    name: []const u8,
+    entries: u64,
+    bytes: u64,
+};
 
 pub const Offer = struct {
     bale: ?BaleOffer = null,

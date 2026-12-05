@@ -9,7 +9,6 @@ pub const Kind = enum(u8) {
     want = 2,
     chunk = 3,
     committed = 4,
-    rejected = 5,
     _,
 };
 

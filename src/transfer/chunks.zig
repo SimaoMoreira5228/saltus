@@ -30,9 +30,6 @@ pub fn send(
     try messages.send(&channel.outgoing, .manifest, &.{manifest.data[0..manifest.size]});
 
     const reply: Message = try .receive(&channel.incoming);
-    if (reply.kind == .rejected) {
-        return error.Rejected;
-    }
     if (reply.kind != .want or reply.length > max_want) {
         return error.InvalidMessage;
     }
@@ -76,6 +73,32 @@ pub fn send(
     if (done.kind != .committed) {
         return error.InvalidMessage;
     }
+}
+
+// NOTE: stops once the inputs are listed, so nothing is hashed before the peer accepts.
+pub fn list(path: [:0]const u8, name: [:0]const u8) !sessions.BaleOffer {
+    const input: bale.bale_input = .{
+        .path = path.ptr,
+        .name = name.ptr,
+    };
+    const options = std.mem.zeroes(bale.bale_transfer_options);
+
+    var failure: bale.bale_error = undefined;
+    var scanner: ?*bale.bale_scan = null;
+    try disk.check(bale.bale_scan_start(&input, 1, &options, &scanner, &failure), &failure);
+    defer bale.bale_scan_destroy(scanner);
+
+    var done = false;
+    while (!done and !bale.bale_scan_get_progress(scanner).listed) {
+        try disk.check(bale.bale_scan_step(scanner, &done, &failure), &failure);
+    }
+    const listed = bale.bale_scan_get_progress(scanner);
+
+    return .{
+        .name = name,
+        .entries = listed.total_entries,
+        .bytes = listed.total_bytes,
+    };
 }
 
 fn scan(
@@ -125,62 +148,42 @@ fn scan(
     return source;
 }
 
-pub const Offered = struct {
-    manifest: []const u8,
-    names: []const []const u8,
-    files: u64,
-    bytes: u64,
-
-    pub fn receive(arena: std.mem.Allocator, channel: *Channel) !Offered {
-        const message: Message = try .receive(&channel.incoming);
-        if (message.kind != .manifest or message.length > max_manifest) {
-            return error.InvalidMessage;
-        }
-        const buffer = try arena.alloc(u8, @intCast(message.length));
-        return describe(arena, try message.read(&channel.incoming, buffer));
+fn receiveManifest(arena: std.mem.Allocator, channel: *Channel) ![]const u8 {
+    const message: Message = try .receive(&channel.incoming);
+    if (message.kind != .manifest or message.length > max_manifest) {
+        return error.InvalidMessage;
     }
 
-    // SECURITY: bale validates every path here, before any of them is shown or looked up.
-    fn describe(arena: std.mem.Allocator, manifest: []const u8) !Offered {
-        var failure: bale.bale_error = undefined;
-        var opened: ?*bale.bale_manifest = null;
-        const status = bale.bale_manifest_open(
-            manifest.ptr,
-            manifest.len,
-            null,
-            &opened,
-            &failure,
-        );
-        try disk.check(status, &failure);
-        defer bale.bale_manifest_destroy(opened);
+    const buffer = try arena.alloc(u8, @intCast(message.length));
+    return message.read(&channel.incoming, buffer);
+}
 
-        var names: std.StringArrayHashMapUnmanaged(void) = .empty;
-        var files: u64 = 0;
-        for (0..bale.bale_manifest_entry_count(opened)) |i| {
-            const entry = bale.bale_manifest_entry_at(opened, i).entry;
-            if (entry.kind == bale.BALE_ENTRY_FILE) {
-                files += 1;
-            }
+// SECURITY: the user agreed to the offer, so the manifest may not name or hold more than it said.
+fn verify(manifest: []const u8, offered: sessions.BaleOffer) !void {
+    var failure: bale.bale_error = undefined;
+    var opened: ?*bale.bale_manifest = null;
+    const status = bale.bale_manifest_open(
+        manifest.ptr,
+        manifest.len,
+        null,
+        &opened,
+        &failure,
+    );
+    try disk.check(status, &failure);
+    defer bale.bale_manifest_destroy(opened);
 
-            const path = std.mem.span(entry.path);
-            const end = std.mem.indexOfScalar(u8, path, '/') orelse path.len;
-            const name = path[0..end];
-            if (!names.contains(name)) {
-                try names.put(arena, try arena.dupe(u8, name), {});
-            }
-        }
-
-        return .{
-            .manifest = manifest,
-            .names = names.keys(),
-            .files = files,
-            .bytes = bale.bale_manifest_get_totals(opened).bytes,
-        };
+    const totals = bale.bale_manifest_get_totals(opened);
+    if (totals.entries > offered.entries or totals.bytes > offered.bytes) {
+        return error.OfferMismatch;
     }
-};
 
-pub fn reject(channel: *Channel) !void {
-    try messages.send(&channel.outgoing, .rejected, &.{});
+    for (0..bale.bale_manifest_entry_count(opened)) |i| {
+        const path = std.mem.span(bale.bale_manifest_entry_at(opened, i).entry.path);
+        const end = std.mem.indexOfScalar(u8, path, '/') orelse path.len;
+        if (!std.mem.eql(u8, path[0..end], offered.name)) {
+            return error.OfferMismatch;
+        }
+    }
 }
 
 pub const Target = struct {
@@ -198,10 +201,14 @@ pub fn accept(
     io: Io,
     arena: std.mem.Allocator,
     channel: *Channel,
-    offered: Offered,
+    offered: sessions.BaleOffer,
     target: Target,
     meter: *Meter,
 ) !Report {
+    const name = try disk.entryName(arena, offered.name);
+    const manifest = try receiveManifest(arena, channel);
+    try verify(manifest, offered);
+
     try Io.Dir.cwd().createDirPath(io, target.directory);
     try Io.Dir.cwd().createDirPath(io, target.state_directory);
     const state_directory = try arena.dupeSentinel(u8, target.state_directory, 0);
@@ -213,8 +220,8 @@ pub fn accept(
     var receiver: ?*bale.bale_receiver = null;
     const opened = bale.bale_receiver_open(
         state_directory,
-        offered.manifest.ptr,
-        offered.manifest.len,
+        manifest.ptr,
+        manifest.len,
         null,
         &receiver,
         &failure,
@@ -226,7 +233,7 @@ pub fn accept(
     while (!done) {
         try disk.check(bale.bale_receiver_resume(receiver, &done, &failure), &failure);
     }
-    try seed(io, arena, receiver, offered, target.directory);
+    try seed(io, arena, receiver, name, target.directory);
 
     var want: bale.bale_bytes = undefined;
     try disk.check(bale.bale_receiver_want(receiver, &want, &failure), &failure);
@@ -243,31 +250,20 @@ pub fn accept(
     };
 }
 
-// SECURITY: what is found here shows in `want`, so only the names being written are searched.
+// SECURITY: what is found here shows in `want`, so only the name being written is searched.
 fn seed(
     io: Io,
     arena: std.mem.Allocator,
     receiver: ?*bale.bale_receiver,
-    offered: Offered,
+    name: []const u8,
     directory: []const u8,
 ) !void {
-    var existing: std.ArrayList([*c]const u8) = .empty;
-    for (offered.names) |name| {
-        const path = try std.fs.path.join(arena, &.{ directory, name });
-        _ = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch continue;
-        try existing.append(arena, (try arena.dupeSentinel(u8, path, 0)).ptr);
-    }
-    if (existing.items.len == 0) {
-        return;
-    }
+    const path = try std.fs.path.joinZ(arena, &.{ directory, name });
+    _ = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch return;
 
+    var existing: [1][*c]const u8 = .{path.ptr};
     var failure: bale.bale_error = undefined;
-    const started = bale.bale_receiver_seed_start(
-        receiver,
-        existing.items.ptr,
-        existing.items.len,
-        &failure,
-    );
+    const started = bale.bale_receiver_seed_start(receiver, &existing, existing.len, &failure);
     try disk.check(started, &failure);
 
     var done = false;
@@ -337,4 +333,31 @@ fn commit(
         meter.update(bale.bale_receiver_get_commit_progress(receiver).bytes);
     }
     meter.end();
+}
+
+test "a manifest may not exceed what was offered" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.txt", .data = "saltus" });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "a.txt", arena.allocator());
+
+    const offered = try list(path, "a.txt");
+    var meter: Meter = try .init(std.testing.io);
+    const source = try scan(.direct, path, "a.txt", &meter);
+    defer bale.bale_source_destroy(source);
+    const encoded = bale.bale_source_get_manifest(source);
+    const manifest = encoded.data[0..encoded.size];
+
+    try verify(manifest, offered);
+
+    var renamed = offered;
+    renamed.name = "b.txt";
+    try std.testing.expectError(error.OfferMismatch, verify(manifest, renamed));
+
+    var smaller = offered;
+    smaller.bytes -= 1;
+    try std.testing.expectError(error.OfferMismatch, verify(manifest, smaller));
 }

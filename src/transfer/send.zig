@@ -58,7 +58,8 @@ pub fn run(
     };
 
     if (session.peer_takes_chunks) {
-        const channel: *Channel = try .offer(io, session, .{ .bale = .{} }, options.relay);
+        const offer: sessions.Offer = .{ .bale = try chunks.list(entry.path, entry.name) };
+        const channel: *Channel = try .offer(io, session, offer, options.relay);
         defer channel.close();
         return chunks.send(session.arena, channel, entry.path, entry.name, meter);
     }
