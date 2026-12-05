@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - uses: seanmiddleditch/gha-setup-ninja@v6
+
+      - run: zig fmt --check build.zig src
+
+      - run: zig build test --summary all
+
+  interop:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - run: >
+          pip install
+          magic-wormhole==0.24.0
+          magic-wormhole-mailbox-server
+          magic-wormhole-transit-relay
+
+      - run: zig build
+
+      - run: python tests/interop.py
+
+  cross:
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - x86_64-linux-musl
+          - aarch64-linux-musl
+          - x86_64-windows-gnu
+          - x86_64-freebsd
+          - aarch64-freebsd
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - run: zig build -Doptimize=fast -Dtarget=${{ matrix.target }}

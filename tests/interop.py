@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""Transfers between saltus and the stock wormhole client through local servers.
+
+Needs magic-wormhole, magic-wormhole-mailbox-server and magic-wormhole-transit-relay.
+"""
+
+import argparse
+import filecmp
+import os
+import random
+import shutil
+import socket
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+TIMEOUT = 60
+
+
+def free_port():
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        return listener.getsockname()[1]
+
+
+def wait_for(port):
+    deadline = time.monotonic() + TIMEOUT
+    while time.monotonic() < deadline:
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=1).close()
+            return
+        except OSError:
+            time.sleep(0.1)
+    raise RuntimeError(f"nothing listening on port {port}")
+
+
+class Clients:
+    def __init__(self, arguments, mailbox_port, relay_port):
+        mailbox = f"ws://127.0.0.1:{mailbox_port}/v1"
+        self.saltus_command = str(arguments.saltus.resolve())
+        self.saltus_options = ["--mailbox", mailbox, "--transit", f"127.0.0.1:{relay_port}"]
+        self.wormhole_prefix = [
+            arguments.wormhole,
+            f"--relay-url={mailbox}",
+            f"--transit-helper=tcp:127.0.0.1:{relay_port}",
+        ]
+
+    def send(self, client, code, what, text):
+        if client == "saltus":
+            operand = ["--text", what] if text else [what]
+            return [self.saltus_command, "send", *operand, *self.saltus_options]
+        operand = ["--text", what] if text else [what]
+        return [*self.wormhole_prefix, "send", "--hide-progress", f"--code={code}", *operand]
+
+    def receive(self, client, code, output):
+        if client == "saltus":
+            options = ["--yes", "--output", str(output), *self.saltus_options]
+            return [self.saltus_command, "receive", code, *options]
+        return [*self.wormhole_prefix, "receive", "--hide-progress", "--accept-file", code]
+
+
+def transfer(clients, sender, receiver, what, output, text=False):
+    code = f"{random.randint(100, 999)}-test-words"
+    sending = subprocess.Popen(
+        clients.send(sender, code, what, text),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        if sender == "saltus":
+            code = sending.stdout.readline().removeprefix("code: ").strip()
+
+        try:
+            received = subprocess.run(
+                clients.receive(receiver, code, output),
+                cwd=output,
+                capture_output=True,
+                text=True,
+                timeout=TIMEOUT,
+            )
+            sent_out, sent_err = sending.communicate(timeout=TIMEOUT)
+        except subprocess.TimeoutExpired as expired:
+            sending.kill()
+            sent_out, sent_err = sending.communicate()
+            raise AssertionError(
+                f"{what}: timed out\nsender: {sent_out}{sent_err}\n"
+                f"receiver: {expired.stdout}{expired.stderr}"
+            ) from expired
+    finally:
+        sending.kill()
+
+    if sending.returncode or received.returncode:
+        raise AssertionError(
+            f"sender {sending.returncode}: {sent_out}{sent_err}\n"
+            f"receiver {received.returncode}: {received.stdout}{received.stderr}"
+        )
+    return received.stdout
+
+
+def reject_wrong_code(clients, receiver, output):
+    sending = subprocess.Popen(
+        clients.send("saltus", None, "secret", text=True),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    try:
+        code = sending.stdout.readline().removeprefix("code: ").strip()
+        wrong = code.split("-")[0] + "-wrong-words"
+        received = subprocess.run(
+            clients.receive(receiver, wrong, output),
+            capture_output=True,
+            text=True,
+            timeout=TIMEOUT,
+        )
+        sending.communicate(timeout=TIMEOUT)
+    finally:
+        sending.kill()
+
+    assert sending.returncode and received.returncode, "a wrong code was accepted"
+    assert "secret" not in received.stdout, received.stdout
+
+
+def make_inputs(root):
+    big = root / "big file ç.bin"
+    big.write_bytes(os.urandom(3 * 1024 * 1024 + 7))
+    empty = root / "empty"
+    empty.write_bytes(b"")
+    folder = root / "album"
+    (folder / "inner").mkdir(parents=True)
+    (folder / "a.txt").write_text("saltus\n" * 1000)
+    (folder / "inner" / "b.bin").write_bytes(os.urandom(70000))
+    return big, empty, folder
+
+
+def assert_same_tree(expected, actual):
+    comparison = filecmp.dircmp(expected, actual, shallow=False)
+    differences = comparison.left_only + comparison.right_only + comparison.diff_files
+    if differences:
+        raise AssertionError(f"{actual} differs: {differences}")
+    for name in comparison.common_dirs:
+        assert_same_tree(expected / name, actual / name)
+
+
+def run_cases(clients, root):
+    big, empty, folder = make_inputs(root)
+    pairs = [("saltus", "wormhole"), ("wormhole", "saltus"), ("saltus", "saltus")]
+
+    for sender, receiver in pairs:
+        name = f"{sender} -> {receiver}"
+        output = root / name
+        output.mkdir()
+
+        message = transfer(clients, sender, receiver, "olá from the test", output, text=True)
+        assert "olá from the test" in message, message
+        print(f"ok  {name}: text")
+
+        for source in (big, empty):
+            transfer(clients, sender, receiver, str(source), output)
+            assert filecmp.cmp(source, output / source.name, shallow=False), source.name
+        print(f"ok  {name}: files")
+
+        transfer(clients, sender, receiver, str(folder), output)
+        assert_same_tree(folder, output / folder.name)
+        leftovers = list(output.glob(".saltus-*"))
+        assert not leftovers, leftovers
+        print(f"ok  {name}: folder")
+
+    for receiver in ("saltus", "wormhole"):
+        reject_wrong_code(clients, receiver, root)
+        print(f"ok  saltus -> {receiver}: wrong code refused")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--saltus", type=Path, default=Path("zig-out/bin/saltus"))
+    parser.add_argument("--wormhole", default=shutil.which("wormhole"))
+    parser.add_argument("--twist", default=shutil.which("twist"))
+    arguments = parser.parse_args()
+
+    mailbox_port, relay_port = free_port(), free_port()
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        servers = [
+            [
+                "wormhole-mailbox",
+                f"--port=tcp:{mailbox_port}:interface=127.0.0.1",
+                f"--channel-db={root / 'relay.sqlite'}",
+            ],
+            ["transitrelay", f"--port=tcp:{relay_port}:interface=127.0.0.1"],
+        ]
+        running = []
+        try:
+            for server in servers:
+                running.append(
+                    subprocess.Popen(
+                        [arguments.twist, *server],
+                        cwd=root,
+                        stdout=subprocess.DEVNULL,
+                    )
+                )
+            wait_for(mailbox_port)
+            wait_for(relay_port)
+            run_cases(Clients(arguments, mailbox_port, relay_port), root)
+        finally:
+            for process in running:
+                process.terminate()
+                process.wait()
+
+
+if __name__ == "__main__":
+    main()
