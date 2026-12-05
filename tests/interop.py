@@ -48,7 +48,8 @@ class Clients:
 
     def send(self, client, code, what, text):
         if client == "saltus":
-            operand = ["--text", what] if text else [what]
+            paths = what if isinstance(what, list) else [what]
+            operand = ["--text", what] if text else paths
             return [self.saltus_command, "send", *operand, *self.saltus_options]
         operand = ["--text", what] if text else [what]
         return [*self.wormhole_prefix, "send", "--hide-progress", f"--code={code}", *operand]
@@ -157,6 +158,20 @@ def decline_before_connecting(clients, root):
     assert "declined.bin" in received.stdout, received.stdout
     assert "connected" not in sent_err + received.stderr, sent_err + received.stderr
     assert not (root / "declined").exists()
+
+
+def several_paths(clients, root):
+    sources = root / "several"
+    (sources / "notes").mkdir(parents=True)
+    (sources / "notes" / "a.txt").write_text("a")
+    (sources / "one.bin").write_bytes(os.urandom(5000))
+    paths = [str(sources / "notes"), str(sources / "one.bin")]
+
+    for receiver, inside in (("saltus", "."), ("wormhole", "saltus-files")):
+        output = root / f"several to {receiver}"
+        output.mkdir()
+        transfer(clients, "saltus", receiver, paths, output)
+        assert_same_tree(sources, output / inside)
 
 
 def compare_verifiers(clients, root):
@@ -272,6 +287,9 @@ def run_cases(clients, root):
 
     decline_before_connecting(clients, root)
     print("ok  saltus -> saltus: declining connects nothing")
+
+    several_paths(clients, root)
+    print("ok  several paths in one send")
 
     compare_verifiers(clients, root)
     print("ok  verifiers match and can stop a transfer")

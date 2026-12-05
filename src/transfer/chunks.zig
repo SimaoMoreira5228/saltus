@@ -19,11 +19,10 @@ const stale_state_seconds = 7 * std.time.s_per_day;
 pub fn send(
     arena: std.mem.Allocator,
     channel: *Channel,
-    path: [:0]const u8,
-    name: [:0]const u8,
+    inputs: []const bale.bale_input,
     meter: *Meter,
 ) !void {
-    const source = try scan(channel.route, path, name, meter);
+    const source = try scan(channel.route, inputs, meter);
     defer bale.bale_source_destroy(source);
 
     const manifest = bale.bale_source_get_manifest(source);
@@ -76,16 +75,16 @@ pub fn send(
 }
 
 // NOTE: stops once the inputs are listed, so nothing is hashed before the peer accepts.
-pub fn list(path: [:0]const u8, name: [:0]const u8) !sessions.BaleOffer {
-    const input: bale.bale_input = .{
-        .path = path.ptr,
-        .name = name.ptr,
-    };
+pub fn list(
+    inputs: []const bale.bale_input,
+    names: []const []const u8,
+) !sessions.BaleOffer {
     const options = std.mem.zeroes(bale.bale_transfer_options);
 
     var failure: bale.bale_error = undefined;
     var scanner: ?*bale.bale_scan = null;
-    try disk.check(bale.bale_scan_start(&input, 1, &options, &scanner, &failure), &failure);
+    const started = bale.bale_scan_start(inputs.ptr, inputs.len, &options, &scanner, &failure);
+    try disk.check(started, &failure);
     defer bale.bale_scan_destroy(scanner);
 
     var done = false;
@@ -95,7 +94,7 @@ pub fn list(path: [:0]const u8, name: [:0]const u8) !sessions.BaleOffer {
     const listed = bale.bale_scan_get_progress(scanner);
 
     return .{
-        .name = name,
+        .names = names,
         .entries = listed.total_entries,
         .bytes = listed.total_bytes,
     };
@@ -103,14 +102,9 @@ pub fn list(path: [:0]const u8, name: [:0]const u8) !sessions.BaleOffer {
 
 fn scan(
     route: @FieldType(Channel, "route"),
-    path: [:0]const u8,
-    name: [:0]const u8,
+    inputs: []const bale.bale_input,
     meter: *Meter,
 ) !?*bale.bale_source {
-    const input: bale.bale_input = .{
-        .path = path.ptr,
-        .name = name.ptr,
-    };
     var options = std.mem.zeroes(bale.bale_transfer_options);
     switch (route) {
         .direct => {
@@ -123,7 +117,8 @@ fn scan(
 
     var failure: bale.bale_error = undefined;
     var scanner: ?*bale.bale_scan = null;
-    try disk.check(bale.bale_scan_start(&input, 1, &options, &scanner, &failure), &failure);
+    const started = bale.bale_scan_start(inputs.ptr, inputs.len, &options, &scanner, &failure);
+    try disk.check(started, &failure);
     defer bale.bale_scan_destroy(scanner);
 
     meter.begin("hashing", 0, null);
@@ -159,7 +154,12 @@ fn receiveManifest(arena: std.mem.Allocator, channel: *Channel) ![]const u8 {
 }
 
 // SECURITY: the user agreed to the offer, so the manifest may not name or hold more than it said.
-fn verify(manifest: []const u8, offered: sessions.BaleOffer) !void {
+fn verify(arena: std.mem.Allocator, manifest: []const u8, offered: sessions.BaleOffer) !void {
+    var names: std.StringHashMapUnmanaged(void) = .empty;
+    for (offered.names) |name| {
+        try names.put(arena, name, {});
+    }
+
     var failure: bale.bale_error = undefined;
     var opened: ?*bale.bale_manifest = null;
     const status = bale.bale_manifest_open(
@@ -180,7 +180,7 @@ fn verify(manifest: []const u8, offered: sessions.BaleOffer) !void {
     for (0..bale.bale_manifest_entry_count(opened)) |i| {
         const path = std.mem.span(bale.bale_manifest_entry_at(opened, i).entry.path);
         const end = std.mem.indexOfScalar(u8, path, '/') orelse path.len;
-        if (!std.mem.eql(u8, path[0..end], offered.name)) {
+        if (!names.contains(path[0..end])) {
             return error.OfferMismatch;
         }
     }
@@ -205,9 +205,11 @@ pub fn accept(
     target: Target,
     meter: *Meter,
 ) !Report {
-    const name = try disk.entryName(arena, offered.name);
+    for (offered.names) |name| {
+        _ = try disk.entryName(arena, name);
+    }
     const manifest = try receiveManifest(arena, channel);
-    try verify(manifest, offered);
+    try verify(arena, manifest, offered);
 
     try Io.Dir.cwd().createDirPath(io, target.directory);
     try Io.Dir.cwd().createDirPath(io, target.state_directory);
@@ -233,7 +235,7 @@ pub fn accept(
     while (!done) {
         try disk.check(bale.bale_receiver_resume(receiver, &done, &failure), &failure);
     }
-    try seed(io, arena, receiver, name, target.directory);
+    try seed(io, arena, receiver, offered.names, target.directory);
 
     var want: bale.bale_bytes = undefined;
     try disk.check(bale.bale_receiver_want(receiver, &want, &failure), &failure);
@@ -250,20 +252,31 @@ pub fn accept(
     };
 }
 
-// SECURITY: what is found here shows in `want`, so only the name being written is searched.
+// SECURITY: what is found here shows in `want`, so only the names being written are searched.
 fn seed(
     io: Io,
     arena: std.mem.Allocator,
     receiver: ?*bale.bale_receiver,
-    name: []const u8,
+    names: []const []const u8,
     directory: []const u8,
 ) !void {
-    const path = try std.fs.path.joinZ(arena, &.{ directory, name });
-    _ = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch return;
+    var existing: std.ArrayList([*c]const u8) = .empty;
+    for (names) |name| {
+        const path = try std.fs.path.joinZ(arena, &.{ directory, name });
+        _ = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch continue;
+        try existing.append(arena, path.ptr);
+    }
+    if (existing.items.len == 0) {
+        return;
+    }
 
-    var existing: [1][*c]const u8 = .{path.ptr};
     var failure: bale.bale_error = undefined;
-    const started = bale.bale_receiver_seed_start(receiver, &existing, existing.len, &failure);
+    const started = bale.bale_receiver_seed_start(
+        receiver,
+        existing.items.ptr,
+        existing.items.len,
+        &failure,
+    );
     try disk.check(started, &failure);
 
     var done = false;
@@ -344,20 +357,24 @@ test "a manifest may not exceed what was offered" {
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.txt", .data = "saltus" });
     const path = try tmp.dir.realPathFileAlloc(std.testing.io, "a.txt", arena.allocator());
 
-    const offered = try list(path, "a.txt");
+    const inputs: []const bale.bale_input = &.{.{
+        .path = path.ptr,
+        .name = "a.txt",
+    }};
+    const offered = try list(inputs, &.{"a.txt"});
     var meter: Meter = try .init(std.testing.io);
-    const source = try scan(.direct, path, "a.txt", &meter);
+    const source = try scan(.direct, inputs, &meter);
     defer bale.bale_source_destroy(source);
     const encoded = bale.bale_source_get_manifest(source);
     const manifest = encoded.data[0..encoded.size];
 
-    try verify(manifest, offered);
+    try verify(arena.allocator(), manifest, offered);
 
     var renamed = offered;
-    renamed.name = "b.txt";
-    try std.testing.expectError(error.OfferMismatch, verify(manifest, renamed));
+    renamed.names = &.{"b.txt"};
+    try std.testing.expectError(error.OfferMismatch, verify(arena.allocator(), manifest, renamed));
 
     var smaller = offered;
     smaller.bytes -= 1;
-    try std.testing.expectError(error.OfferMismatch, verify(manifest, smaller));
+    try std.testing.expectError(error.OfferMismatch, verify(arena.allocator(), manifest, smaller));
 }

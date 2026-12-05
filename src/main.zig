@@ -16,7 +16,7 @@ const Io = std.Io;
 
 const usage =
     \\usage:
-    \\  saltus send <file or folder>
+    \\  saltus send <files or folders>
     \\  saltus send --text <message>
     \\  saltus receive [code]
     \\
@@ -35,7 +35,7 @@ const Command = enum { send, receive };
 
 const Options = struct {
     command: Command,
-    operand: ?[]const u8 = null,
+    operands: []const []const u8 = &.{},
     text: ?[]const u8 = null,
     output: []const u8 = ".",
     yes: bool = false,
@@ -44,7 +44,7 @@ const Options = struct {
     mailbox: []const u8 = sessions.public_mailbox,
     relay: ?[]const u8 = transit.public_relay,
 
-    fn parse(args: []const [:0]const u8) error{Usage}!Options {
+    fn parse(arena: std.mem.Allocator, args: []const [:0]const u8) !Options {
         if (args.len < 2) {
             return error.Usage;
         }
@@ -53,6 +53,7 @@ const Options = struct {
             .command = std.meta.stringToEnum(Command, args[1]) orelse return error.Usage,
         };
 
+        var operands: std.ArrayList([]const u8) = .empty;
         var i: usize = 2;
         while (i < args.len) : (i += 1) {
             const arg: []const u8 = args[i];
@@ -72,19 +73,20 @@ const Options = struct {
                 options.mailbox = try value(args, &i);
             } else if (is(arg, "--transit")) {
                 options.relay = try value(args, &i);
-            } else if (std.mem.startsWith(u8, arg, "-") or options.operand != null) {
+            } else if (std.mem.startsWith(u8, arg, "-")) {
                 return error.Usage;
             } else {
-                options.operand = arg;
+                try operands.append(arena, arg);
             }
         }
 
-        const has_path = options.operand != null;
+        options.operands = operands.items;
+        const has_path = options.operands.len != 0;
         const has_text = options.text != null;
         if (options.command == .send and has_path == has_text) {
             return error.Usage;
         }
-        if (options.command == .receive and has_text) {
+        if (options.command == .receive and (has_text or options.operands.len > 1)) {
             return error.Usage;
         }
 
@@ -138,7 +140,7 @@ pub fn main(init: std.process.Init) !u8 {
         .output = &output.interface,
     };
 
-    const options = Options.parse(try init.minimal.args.toSlice(arena)) catch {
+    const options = Options.parse(arena, try init.minimal.args.toSlice(arena)) catch {
         try console.output.writeAll(usage);
         try console.output.flush();
         return 2;
@@ -167,7 +169,7 @@ fn send(
     const source: sending.Source = if (options.text) |text|
         .{ .text = text }
     else
-        try .fromPath(io, arena, options.operand.?);
+        try .fromPaths(io, arena, options.operands);
 
     var session: sessions.Session = undefined;
     try session.create(io, arena, options.mailbox, codes.default_word_count);
@@ -202,7 +204,9 @@ fn receive(
     const io = console.io;
     const relay = if (options.relay) |text| try transit.Endpoint.parse(text) else null;
     var code_buffer: [256]u8 = undefined;
-    const code = options.operand orelse
+    const code = if (options.operands.len == 1)
+        options.operands[0]
+    else
         try code_prompt.read(io, console.input, console.output, &code_buffer);
 
     var session: sessions.Session = undefined;
@@ -223,11 +227,10 @@ fn receive(
         },
         .chunks => {
             const offered = incoming.offer.bale.?;
-            try console.say("{f}, {Bi:.1}, entries: {d}", .{
-                sessions.printable(offered.name),
-                offered.bytes,
-                offered.entries,
-            });
+            for (offered.names) |name| {
+                try console.say("{f}", .{sessions.printable(name)});
+            }
+            try console.say("{Bi:.1}, entries: {d}", .{ offered.bytes, offered.entries });
         },
         .file => {
             const file = incoming.offer.file.?;
@@ -326,6 +329,8 @@ fn describe(err: anyerror) []const u8 {
         error.EndOfStream, error.ReadFailed, error.WriteFailed => "the connection was lost",
         error.NoStateDirectory => "set HOME or XDG_STATE_HOME so transfers can resume",
         error.UnsupportedSource => "only files and folders can be sent",
+        error.DuplicateName => "two of the paths have the same name",
+        error.TooManyPaths => "too many paths; put them in a folder and send that",
         error.OfferMismatch => "the sender's files do not match what was offered",
         error.BaleFailed, error.PeerFailed, error.MailboxRefused => "transfer failed",
         else => @errorName(err),

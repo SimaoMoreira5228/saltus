@@ -22,22 +22,26 @@ pub fn temporaryZipPath(io: Io, arena: std.mem.Allocator, directory: []const u8)
     return arena.dupeSentinel(u8, path, 0);
 }
 
-pub fn packDirectory(
+pub fn packZip(
     io: Io,
     arena: std.mem.Allocator,
-    path: []const u8,
+    inputs: []const bale.bale_input,
     temporary_directory: []const u8,
     meter: *Meter,
 ) !Directory {
-    const input: bale.bale_input = .{
-        .path = (try arena.dupeSentinel(u8, path, 0)).ptr,
-        .name = "",
-    };
     const zip_path = try temporaryZipPath(io, arena, temporary_directory);
 
     var failure: bale.bale_error = undefined;
     var pack: ?*bale.bale_pack = null;
-    try check(bale.bale_pack_zip_start(&input, 1, zip_path, null, &pack, &failure), &failure);
+    const started = bale.bale_pack_zip_start(
+        inputs.ptr,
+        inputs.len,
+        zip_path,
+        null,
+        &pack,
+        &failure,
+    );
+    try check(started, &failure);
     defer bale.bale_pack_destroy(pack);
 
     meter.begin("zipping", 0, null);

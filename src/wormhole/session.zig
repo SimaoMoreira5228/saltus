@@ -25,7 +25,7 @@ pub const DirectoryOffer = struct {
 };
 
 pub const BaleOffer = struct {
-    name: []const u8,
+    names: []const []const u8,
     entries: u64,
     bytes: u64,
 };

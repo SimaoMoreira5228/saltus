@@ -1,5 +1,7 @@
 const std = @import("std");
 
+const bale = @import("bale");
+
 const sessions = @import("../wormhole/session.zig");
 const transit = @import("../wormhole/transit.zig");
 const Channel = @import("channel.zig").Channel;
@@ -16,13 +18,8 @@ pub const Entry = struct {
     name: [:0]const u8,
     kind: enum { file, directory },
     size: u64,
-};
 
-pub const Source = union(enum) {
-    text: []const u8,
-    entry: Entry,
-
-    pub fn fromPath(io: Io, arena: std.mem.Allocator, path: []const u8) !Source {
+    fn fromPath(io: Io, arena: std.mem.Allocator, path: []const u8) !Entry {
         const real_path = try Io.Dir.cwd().realPathFileAlloc(io, path, arena);
         const name = std.fs.path.basename(real_path);
         const stat = try Io.Dir.cwd().statFile(io, real_path, .{});
@@ -31,12 +28,43 @@ pub const Source = union(enum) {
             return error.UnsupportedSource;
         }
 
-        return .{ .entry = .{
+        return .{
             .path = real_path,
             .name = try arena.dupeSentinel(u8, name, 0),
             .kind = if (stat.kind == .file) .file else .directory,
             .size = stat.size,
-        } };
+        };
+    }
+};
+
+// NOTE: stock wormhole takes one item, so several travel as a folder of this name.
+const bundle_name = "saltus-files";
+
+// NOTE: the names travel in one mailbox message, which holds 256 KiB of hex.
+const max_offered_names = 64 * 1024;
+
+pub const Source = union(enum) {
+    text: []const u8,
+    entries: []const Entry,
+
+    pub fn fromPaths(io: Io, arena: std.mem.Allocator, paths: []const []const u8) !Source {
+        const entries = try arena.alloc(Entry, paths.len);
+        var names: std.StringHashMapUnmanaged(void) = .empty;
+        var named: usize = 0;
+
+        for (entries, paths) |*entry, path| {
+            entry.* = try .fromPath(io, arena, path);
+            if ((try names.getOrPut(arena, entry.name)).found_existing) {
+                return error.DuplicateName;
+            }
+
+            named += entry.name.len + 3;
+            if (named > max_offered_names) {
+                return error.TooManyPaths;
+            }
+        }
+
+        return .{ .entries = entries };
     }
 };
 
@@ -52,31 +80,50 @@ pub fn run(
     options: Options,
     meter: *Meter,
 ) !void {
-    const entry = switch (source) {
+    const entries = switch (source) {
         .text => |text| return sendText(session, text),
-        .entry => |entry| entry,
+        .entries => |entries| entries,
     };
+    const first = entries[0];
 
-    if (session.peer_takes_chunks) {
-        const offer: sessions.Offer = .{ .bale = try chunks.list(entry.path, entry.name) };
-        const channel: *Channel = try .offer(io, session, offer, options.relay);
-        defer channel.close();
-        return chunks.send(session.arena, channel, entry.path, entry.name, meter);
+    const inputs = try session.arena.alloc(bale.bale_input, entries.len);
+    for (inputs, entries) |*input, entry| {
+        input.* = .{
+            .path = entry.path.ptr,
+            .name = entry.name.ptr,
+        };
     }
 
-    if (entry.kind == .file) {
+    if (session.peer_takes_chunks) {
+        const names = try session.arena.alloc([]const u8, entries.len);
+        for (names, entries) |*name, entry| {
+            name.* = entry.name;
+        }
+
+        const offer: sessions.Offer = .{ .bale = try chunks.list(inputs, names) };
+        const channel: *Channel = try .offer(io, session, offer, options.relay);
+        defer channel.close();
+        return chunks.send(session.arena, channel, inputs, meter);
+    }
+
+    if (entries.len == 1 and first.kind == .file) {
         const offer: sessions.Offer = .{
-            .file = .{ .filename = entry.name, .filesize = entry.size },
+            .file = .{ .filename = first.name, .filesize = first.size },
         };
         const channel: *Channel = try .offer(io, session, offer, options.relay);
         defer channel.close();
-        return stream(io, channel, entry.path, entry.size, meter);
+        return stream(io, channel, first.path, first.size, meter);
     }
 
-    const zip = try disk.packDirectory(
+    // NOTE: a lone folder is zipped as its contents, which the receiver puts under `dirname`.
+    if (entries.len == 1) {
+        inputs[0].name = "";
+    }
+
+    const zip = try disk.packZip(
         io,
         session.arena,
-        entry.path,
+        inputs,
         options.temporary_directory,
         meter,
     );
@@ -87,7 +134,7 @@ pub fn run(
     const offer: sessions.Offer = .{
         .directory = .{
             .mode = "zipfile/deflated",
-            .dirname = entry.name,
+            .dirname = if (entries.len == 1) first.name else bundle_name,
             .zipsize = zip.zip_size,
             .numbytes = zip.bytes,
             .numfiles = zip.files,
