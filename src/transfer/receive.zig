@@ -62,6 +62,31 @@ pub const Incoming = struct {
         try session.send(.{ .@"error" = "transfer rejected" });
     }
 
+    // NOTE: nothing can be taken back from a pipe, so only the exit status tells it is whole.
+    pub fn pipe(
+        incoming: *const Incoming,
+        io: Io,
+        session: *Session,
+        relay: ?transit.Endpoint,
+        meter: *Meter,
+    ) !void {
+        const channel: *Channel = try .accept(io, session, incoming.peer.?, relay);
+        defer channel.close();
+
+        var body: Body = .{ .channel = channel, .hasher = .init(.{}) };
+        var output = Io.File.stdout().writerStreaming(io, &.{});
+        const copied = switch (incoming.kind) {
+            .file => body.copy(incoming.offer.file.?.filesize, &output.interface, meter),
+            .stream => body.drain(&output.interface, meter),
+            .text, .directory, .chunks => unreachable,
+        };
+        copied catch |err| {
+            return if (output.err != null) error.OutputFailed else err;
+        };
+
+        try body.acknowledge();
+    }
+
     pub fn accept(
         incoming: *const Incoming,
         io: Io,

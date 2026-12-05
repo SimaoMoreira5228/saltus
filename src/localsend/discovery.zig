@@ -43,6 +43,12 @@ pub const Found = struct {
     fingerprint: tls.Fingerprint,
 };
 
+pub fn available() bool {
+    var multicast = Multicast.open() catch return false;
+    multicast.close();
+    return true;
+}
+
 const Multicast = struct {
     handle: isize,
     buffer: [interfaces.max_addresses][4]u8,

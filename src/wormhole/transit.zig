@@ -456,7 +456,7 @@ fn meet(
     };
 }
 
-fn hostname(arena: std.mem.Allocator, address: interfaces.Address) ![]const u8 {
+pub fn hostname(arena: std.mem.Allocator, address: interfaces.Address) ![]const u8 {
     switch (address) {
         .ip4 => |bytes| return std.fmt.allocPrint(arena, "{d}.{d}.{d}.{d}", .{
             bytes[0],

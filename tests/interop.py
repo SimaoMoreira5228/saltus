@@ -494,6 +494,65 @@ def stream_from_stdin(clients, root):
         assert not list(output.glob(".saltus-*"))
 
 
+def receive_into_pipe(clients, root):
+    source = root / "piped.bin"
+    source.write_bytes(os.urandom(2 * 1024 * 1024 + 3))
+    folder = root / "not piped"
+    folder.mkdir()
+    (folder / "a").write_text("a")
+
+    cases = [("saltus", source), ("wormhole", source), ("saltus", folder)]
+    for number, (sender, what) in enumerate(cases):
+        code = f"{300 + number}-pipe-test"
+        sending = subprocess.Popen(
+            clients.send(sender, code, str(what), text=False),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            if sender == "saltus":
+                code = sending.stdout.readline().decode().removeprefix("code: ").strip()
+            received = subprocess.run(
+                [*clients.receive("saltus", code, root), "-o", "-"],
+                cwd=root,
+                capture_output=True,
+                timeout=TIMEOUT,
+            )
+            sending.communicate(timeout=TIMEOUT)
+        finally:
+            sending.kill()
+
+        if what == folder:
+            assert received.returncode and sending.returncode and not received.stdout, received.stderr
+        else:
+            assert received.returncode == 0 and sending.returncode == 0, received.stderr
+            assert received.stdout == source.read_bytes()
+    assert not (root / "-").exists()
+
+
+def doctor_reports(clients):
+    healthy = subprocess.run(
+        [clients.saltus_command, "doctor", *clients.saltus_options],
+        capture_output=True,
+        text=True,
+        timeout=TIMEOUT,
+    )
+    assert healthy.returncode == 0, healthy.stderr
+    assert "mailbox        reached" in healthy.stdout, healthy.stdout
+    assert "transit relay  reached" in healthy.stdout, healthy.stdout
+
+    nowhere = f"127.0.0.1:{free_port()}"
+    broken = subprocess.run(
+        [clients.saltus_command, "doctor", "--mailbox", f"ws://{nowhere}/v1", "--transit", nowhere],
+        capture_output=True,
+        text=True,
+        timeout=TIMEOUT,
+    )
+    assert broken.returncode == 0, broken.stderr
+    assert "mailbox        cannot reach" in broken.stdout, broken.stdout
+    assert "transit relay  cannot reach" in broken.stdout, broken.stdout
+
+
 def send_by_ticket(clients, root):
     source = root / "by ticket.bin"
     source.write_bytes(os.urandom(300000))
@@ -597,6 +656,12 @@ def run_cases(clients, root):
 
     stream_from_stdin(clients, root)
     print("ok  standard input streams to saltus and arrives as a file at wormhole")
+
+    receive_into_pipe(clients, root)
+    print("ok  a single file goes to a pipe and a folder is refused")
+
+    doctor_reports(clients)
+    print("ok  doctor tells a reachable server from a dead one")
 
     send_by_ticket(clients, root)
     print("ok  a ticket serves only whoever has all of it")

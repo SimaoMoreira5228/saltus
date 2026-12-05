@@ -4,6 +4,7 @@ const Channel = @import("transfer/channel.zig").Channel;
 const chunks = @import("transfer/chunks.zig");
 const code_prompt = @import("code_prompt.zig");
 const Console = @import("console.zig").Console;
+const doctor = @import("doctor.zig");
 const listening = @import("localsend/receive.zig");
 const nearby = @import("nearby.zig");
 const race = @import("race.zig");
@@ -32,7 +33,9 @@ const usage =
     \\  saltus send --to <contact|nearby name|ip[:port]> <files or folders | --text message>
     \\  saltus receive [code|ticket]            neither: type one, or accept a nearby device
     \\  saltus receive --nearby
+    \\  saltus receive [code] -o -              write a file, stream or message to a pipe
     \\  saltus nearby
+    \\  saltus doctor                           what works from this machine and network
     \\  saltus pair [code]                      make a contact, once, with a code
     \\  saltus contacts [rm <name> | rename <name> <new name>]
     \\
@@ -49,7 +52,7 @@ const usage =
     \\
 ;
 
-const Command = enum { send, receive, nearby, pair, contacts };
+const Command = enum { send, receive, nearby, pair, contacts, doctor };
 
 const Options = struct {
     command: Command,
@@ -66,6 +69,10 @@ const Options = struct {
     verify: bool = false,
     mailbox: []const u8 = sessions.public_mailbox,
     relay: ?[]const u8 = transit.public_relay,
+
+    fn pipes(options: Options) bool {
+        return std.mem.eql(u8, options.output, "-");
+    }
 
     fn parse(arena: std.mem.Allocator, args: []const [:0]const u8) !Options {
         if (args.len < 2) {
@@ -136,7 +143,8 @@ const Options = struct {
         if (options.command == .contacts and has_text) {
             return error.Usage;
         }
-        if (options.command == .nearby and (has_text or has_path)) {
+        const bare = options.command == .nearby or options.command == .doctor;
+        if (bare and (has_text or has_path)) {
             return error.Usage;
         }
         const transfers = options.command == .send or options.command == .receive;
@@ -149,6 +157,9 @@ const Options = struct {
             return error.Usage;
         }
         if (options.to != null and options.command != .send) {
+            return error.Usage;
+        }
+        if (options.pipes() and (options.command != .receive or options.nearby)) {
             return error.Usage;
         }
         if (options.nearby and (options.command != .receive or has_path)) {
@@ -191,6 +202,9 @@ pub fn main(init: std.process.Init) !u8 {
         try console.output.flush();
         return 2;
     };
+    if (options.pipes()) {
+        output = Io.File.stderr().writerStreaming(io, &output_buffer);
+    }
 
     const result = switch (options.command) {
         .send => if (options.ticket)
@@ -212,6 +226,7 @@ pub fn main(init: std.process.Init) !u8 {
             receive(console, arena, options, init.environ_map),
         .pair => pair(console, arena, options, init.environ_map),
         .contacts => manageContacts(console, arena, options, init.environ_map),
+        .doctor => diagnose(console, arena, options, init.environ_map),
         .nearby => nearby.list(console, arena, .{
             .name = options.name,
             .environment = init.environ_map,
@@ -268,6 +283,19 @@ fn manageContacts(
 ) !void {
     const config = try contacts.directory(arena, environment);
     try contacts.manage(console, arena, config, options.operands);
+}
+
+fn diagnose(
+    console: Console,
+    arena: std.mem.Allocator,
+    options: Options,
+    environment: *const std.process.Environ.Map,
+) !void {
+    try doctor.run(console, arena, .{
+        .mailbox = options.mailbox,
+        .relay = options.relay,
+        .config = try contacts.directory(arena, environment),
+    });
 }
 
 // SECURITY: a contact is lasting, so both sides compare verifiers and `--yes` does not answer.
@@ -389,6 +417,9 @@ fn receive(
     environment: *const std.process.Environ.Map,
 ) !void {
     const io = console.io;
+    if (options.pipes() and try Io.File.stdout().isTty(io)) {
+        return error.OutputIsTerminal;
+    }
     const relay = if (options.relay) |text| try transit.Endpoint.parse(text) else null;
     var code_buffer: [2048]u8 = undefined;
     const listens = options.operands.len == 0 and !options.code_only and !options.verify and
@@ -423,6 +454,9 @@ fn receive(
     } else try code_prompt.read(io, console.input, console.output, &code_buffer);
 
     if (std.mem.startsWith(u8, code, tickets.prefix)) {
+        if (options.pipes()) {
+            return error.CannotPipe;
+        }
         const use_relays = transit.usesPublicRelays(relay);
         return tickets.receive(console, arena, use_relays, code, .{
             .directory = options.output,
@@ -435,6 +469,8 @@ fn receive(
     var session: sessions.Session = undefined;
     try session.join(io, arena, options.mailbox, code);
     defer session.close();
+    // NOTE: chunks arrive out of order, so a pipe asks for the plain offers instead.
+    session.takes_chunks = !options.pipes();
     try session.establish();
     if (options.verify) {
         try compareVerifiers(console, &session);
@@ -447,7 +483,12 @@ fn receive(
             try console.say("stream {f}, size unknown", .{sessions.printable(stream.name)});
         },
         .text => {
-            try console.say("{f}", .{sessions.printable(incoming.offer.message.?)});
+            const message = incoming.offer.message.?;
+            if (options.pipes()) {
+                try Io.File.stdout().writeStreamingAll(io, message);
+            } else {
+                try console.say("{f}", .{sessions.printable(message)});
+            }
             try incoming.acknowledgeText(&session);
             session.mood = .happy;
             return;
@@ -473,6 +514,11 @@ fn receive(
         },
     }
 
+    if (options.pipes() and incoming.kind != .file and incoming.kind != .stream) {
+        try receiving.Incoming.reject(&session);
+        return error.CannotPipe;
+    }
+
     if (!try console.confirmed(options.yes)) {
         try receiving.Incoming.reject(&session);
         return error.Rejected;
@@ -480,7 +526,11 @@ fn receive(
 
     var meter: Meter = try .init(io);
     if (incoming.kind != .chunks) {
-        try incoming.accept(io, &session, options.output, options.replace, relay, &meter);
+        if (options.pipes()) {
+            try incoming.pipe(io, &session, relay, &meter);
+        } else {
+            try incoming.accept(io, &session, options.output, options.replace, relay, &meter);
+        }
         session.mood = .happy;
         std.log.info("received", .{});
         return;
@@ -543,6 +593,9 @@ fn describe(err: anyerror) []const u8 {
         error.InvalidCode => "a code looks like 7-guitarist-revenge",
         error.PeerUnreachable => "could not connect to the other side",
         error.Rejected => "transfer rejected",
+        error.CannotPipe => "only a single file, a stream or a message can go to a pipe",
+        error.OutputIsTerminal => "-o - needs a pipe or a file to write to, not a terminal",
+        error.OutputFailed => "could not write to standard output",
         error.Interrupted => "interrupted",
         error.VerifierMismatch => "the verifiers were not confirmed",
         error.EndOfStream, error.ReadFailed, error.WriteFailed => "the connection was lost",

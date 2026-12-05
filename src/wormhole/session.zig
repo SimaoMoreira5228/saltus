@@ -108,6 +108,7 @@ pub const Session = struct {
     sent: u32,
     received: u32,
     mood: mailboxes.Mood,
+    takes_chunks: bool,
     peer_takes_chunks: bool,
     peer_takes_stream: bool,
     peer_takes_iroh: bool,
@@ -163,7 +164,10 @@ pub const Session = struct {
         const ours: Version = .{
             .app_versions = .{
                 .saltus = 1,
-                .payload = &.{ chunks_payload, stream_payload },
+                .payload = if (session.takes_chunks)
+                    &.{ chunks_payload, stream_payload }
+                else
+                    &.{stream_payload},
                 .transports = if (iroh.enabled) &.{iroh_transport} else &.{},
             },
         };
@@ -235,6 +239,7 @@ pub const Session = struct {
         session.sent = 0;
         session.received = 0;
         session.mood = .errory;
+        session.takes_chunks = true;
         session.peer_takes_chunks = false;
         session.peer_takes_stream = false;
         session.peer_takes_iroh = false;
