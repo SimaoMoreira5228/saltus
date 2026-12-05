@@ -166,6 +166,16 @@ pub fn receive(
     });
 }
 
+fn announce(arena: std.mem.Allocator, endpoint: *iroh.Endpoint, use_relays: bool) !void {
+    if (!use_relays) {
+        std.log.info("ready for contacts on this network", .{});
+    } else if (try endpoint.reachesRelay(arena)) {
+        std.log.info("ready; contacts elsewhere can find this inbox in a few seconds", .{});
+    } else {
+        std.log.warn("no relay reached; only contacts on this network can find this inbox", .{});
+    }
+}
+
 // NOTE: serves one contact at a time, until the process is stopped.
 pub fn inbox(
     console: Console,
@@ -182,11 +192,16 @@ pub fn inbox(
     defer claim.close(io);
 
     std.log.info("receiving into {s}", .{options.directory});
+    var announced = false;
     while (true) {
         _ = memory.reset(.retain_capacity);
         const arena = memory.allocator();
 
         const endpoint = try openEndpoint(io, arena, config, use_relays, true);
+        if (!announced) {
+            announced = true;
+            try announce(arena, endpoint, use_relays);
+        }
         const offered = direct.await(io, arena, endpoint, config) catch |err| {
             endpoint.close();
             std.log.warn("a contact could not be heard: {t}", .{err});

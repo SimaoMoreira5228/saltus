@@ -97,8 +97,7 @@ fn checkIroh(console: Console, arena: std.mem.Allocator, use_relays: bool) !void
         return;
     }
 
-    const address = try endpoint.address(try arena.alloc(u8, iroh.max_address));
-    if (std.mem.indexOf(u8, address, "\"Relay\"") != null) {
+    if (try endpoint.reachesRelay(arena)) {
         try console.say("iroh           ready, relay reached", .{});
     } else {
         try console.say("iroh           no relay reached; direct connections only", .{});

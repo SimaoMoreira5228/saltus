@@ -60,6 +60,12 @@ pub const Endpoint = struct {
         return out[0..@intCast(length)];
     }
 
+    // NOTE: waits a few seconds at most for a relay, without which only the local network can dial.
+    pub fn reachesRelay(endpoint: *Endpoint, arena: std.mem.Allocator) !bool {
+        const own = try endpoint.address(try arena.alloc(u8, max_address));
+        return std.mem.indexOf(u8, own, "\"Relay\"") != null;
+    }
+
     // NOTE: like `connect`, blocks without being an `Io` cancelation point; only `cancel` ends it.
     // SECURITY: only a peer whose stream begins with `expected` is accepted.
     pub fn accept(endpoint: *Endpoint, expected: []const u8) !void {
