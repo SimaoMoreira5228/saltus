@@ -445,7 +445,7 @@ fn meet(
     peer: ?[]const u8,
 ) anyerror!Link {
     switch (handshake.role) {
-        .sender => try endpoint.accept(),
+        .sender => try endpoint.accept(""),
         .receiver => try endpoint.connect(peer.?),
     }
     try handshake.exchange(&endpoint.writer, &endpoint.reader, .direct);

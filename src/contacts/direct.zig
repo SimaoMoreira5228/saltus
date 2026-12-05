@@ -12,6 +12,7 @@ const keys = @import("../wormhole/keys.zig");
 const sessions = @import("../wormhole/session.zig");
 const transit = @import("../wormhole/transit.zig");
 const books = @import("book.zig");
+const tickets = @import("../ticket.zig");
 
 const Io = std.Io;
 const Message = messages.Message;
@@ -40,6 +41,67 @@ pub fn send(
     const channel = try open(io, arena, endpoint, key, .sender);
     defer channel.close();
 
+    try deliver(arena, channel, source, contact.name, meter);
+}
+
+// SECURITY: the token is all a ticket asks for; whoever shows it first is the one who is served.
+pub fn serve(
+    io: Io,
+    arena: std.mem.Allocator,
+    endpoint: *iroh.Endpoint,
+    token: tickets.Token,
+    source: sending.Source,
+    meter: *Meter,
+) !void {
+    var key: keys.Key = undefined;
+    admit(endpoint, token, &key) catch |err| {
+        endpoint.close();
+        return err;
+    };
+    const channel = try open(io, arena, endpoint, key, .sender);
+    defer channel.close();
+
+    try deliver(arena, channel, source, "the other side", meter);
+}
+
+fn admit(endpoint: *iroh.Endpoint, token: tickets.Token, key: *keys.Key) !void {
+    try endpoint.accept(&token);
+    try endpoint.reader.readSliceAll(key);
+}
+
+pub fn redeem(
+    io: Io,
+    arena: std.mem.Allocator,
+    endpoint: *iroh.Endpoint,
+    ticket: tickets.Ticket,
+) !Offered {
+    var key: keys.Key = undefined;
+    io.random(&key);
+
+    present(endpoint, ticket, &key) catch |err| {
+        endpoint.close();
+        return err;
+    };
+    const channel = try open(io, arena, endpoint, key, .receiver);
+    errdefer channel.close();
+
+    return .{ .sender = null, .offer = try readOffer(arena, channel), .channel = channel };
+}
+
+fn present(endpoint: *iroh.Endpoint, ticket: tickets.Ticket, key: *const keys.Key) !void {
+    try endpoint.connect(ticket.address);
+    try endpoint.writer.writeAll(&ticket.token);
+    try endpoint.writer.writeAll(key);
+    try endpoint.writer.flush();
+}
+
+fn deliver(
+    arena: std.mem.Allocator,
+    channel: *Channel,
+    source: sending.Source,
+    receiver: []const u8,
+    meter: *Meter,
+) !void {
     var inputs: []bale.bale_input = &.{};
     const offer: sessions.Offer = switch (source) {
         .text => |text| .{ .message = text },
@@ -59,7 +121,7 @@ pub fn send(
     });
     try messages.send(&channel.outgoing, .offer, &.{json});
 
-    std.log.info("waiting for {f} to accept", .{sessions.printable(contact.name)});
+    std.log.info("waiting for {f} to accept", .{sessions.printable(receiver)});
     const reply: Message = try .receive(&channel.incoming);
     var answer: [accepted.len]u8 = undefined;
     if (reply.kind != .answer) {
@@ -91,7 +153,8 @@ fn dial(
 }
 
 pub const Offered = struct {
-    contact: books.Contact,
+    // NOTE: null for a ticket, which says nothing about who made it.
+    sender: ?[]const u8,
     offer: sessions.Offer,
     channel: *Channel,
 
@@ -109,7 +172,7 @@ pub fn await(
     book: *const books.Book,
 ) anyerror!Offered {
     const contact = while (true) {
-        try endpoint.accept();
+        try endpoint.accept("");
 
         // SECURITY: a stranger who learned this key gets nothing read or written.
         const id = std.fmt.bytesToHex(try endpoint.remote(), .lower);
@@ -123,20 +186,24 @@ pub fn await(
     try endpoint.reader.readSliceAll(&key);
     const channel = try open(io, arena, endpoint, key, .receiver);
 
+    return .{
+        .sender = contact.name,
+        .offer = try readOffer(arena, channel),
+        .channel = channel,
+    };
+}
+
+fn readOffer(arena: std.mem.Allocator, channel: *Channel) !sessions.Offer {
     const message: Message = try .receive(&channel.incoming);
     if (message.kind != .offer or message.length > max_offer) {
         return error.InvalidMessage;
     }
     const json = try message.read(&channel.incoming, try arena.alloc(u8, @intCast(message.length)));
 
-    return .{
-        .contact = contact,
-        .offer = try std.json.parseFromSliceLeaky(sessions.Offer, arena, json, .{
-            .ignore_unknown_fields = true,
-            .allocate = .alloc_always,
-        }),
-        .channel = channel,
-    };
+    return std.json.parseFromSliceLeaky(sessions.Offer, arena, json, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    });
 }
 
 fn open(

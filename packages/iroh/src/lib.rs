@@ -4,11 +4,12 @@ use std::slice;
 use std::time::Duration;
 
 use iroh::address_lookup::{DnsAddressLookup, PkarrPublisher};
-use iroh::endpoint::{Connection, RecvStream, SendStream, presets};
+use iroh::endpoint::{Connection, Incoming, RecvStream, SendStream, presets};
 use iroh::{Endpoint, EndpointAddr, RelayMode, SecretKey};
 use iroh_mdns_address_lookup::MdnsAddressLookup;
 use tokio::runtime::Runtime;
 use tokio::sync::Mutex;
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 const ALPN: &[u8] = b"saltus/1";
@@ -16,7 +17,31 @@ const FAILED: i32 = -1;
 const CANCELED: i32 = -2;
 const ONLINE_TIMEOUT: Duration = Duration::from_secs(5);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
-const STREAM_TIMEOUT: Duration = Duration::from_secs(10);
+const GREETING_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_GREETINGS: usize = 32;
+
+type Greeted = (Connection, SendStream, RecvStream);
+
+// NOTE: a peer is handed over once it has opened its stream and begun it with `expected`.
+async fn greet(incoming: Incoming, expected: Vec<u8>) -> Option<Greeted> {
+    let greeting = async {
+        let connection = incoming.await.ok()?;
+        let (send, mut receive) = connection.accept_bi().await.ok()?;
+
+        let mut shown = vec![0; expected.len()];
+        receive.read_exact(&mut shown).await.ok()?;
+        let difference = shown
+            .iter()
+            .zip(&expected)
+            .fold(0, |difference, (a, b)| difference | (a ^ b));
+
+        (difference == 0).then_some((connection, send, receive))
+    };
+
+    tokio::time::timeout(GREETING_TIMEOUT, greeting)
+        .await
+        .ok()?
+}
 
 struct Iroh {
     runtime: Runtime,
@@ -26,6 +51,7 @@ struct Iroh {
     connection: Mutex<Option<Connection>>,
     send: Mutex<Option<SendStream>>,
     receive: Mutex<Option<RecvStream>>,
+    greetings: Mutex<JoinSet<Option<Greeted>>>,
 }
 
 impl Iroh {
@@ -77,6 +103,7 @@ impl Iroh {
             connection: Mutex::new(None),
             send: Mutex::new(None),
             receive: Mutex::new(None),
+            greetings: Mutex::new(JoinSet::new()),
         })
     }
 
@@ -96,25 +123,29 @@ impl Iroh {
         *self.receive.lock().await = Some(receive);
     }
 
-    // SECURITY: asking again turns the previous peer away, and one that opens no stream cannot
-    // keep others waiting for ever.
-    async fn accept(&self) -> Option<()> {
+    // SECURITY: peers are greeted side by side, so a silent one cannot hold up the next. Asking
+    // again turns the previous peer away.
+    async fn accept(&self, expected: &[u8]) -> Option<()> {
         if let Some(refused) = self.connection.lock().await.take() {
             refused.close(1u32.into(), b"refused");
         }
 
+        let mut greetings = self.greetings.lock().await;
         loop {
-            let incoming = self.endpoint.accept().await?;
-            let Ok(connection) = incoming.await else {
-                continue;
-            };
-            let stream = tokio::time::timeout(STREAM_TIMEOUT, connection.accept_bi()).await;
-            let Ok(Ok((send, receive))) = stream else {
-                continue;
-            };
-
-            self.keep(connection, send, receive).await;
-            return Some(());
+            tokio::select! {
+                incoming = self.endpoint.accept() => {
+                    let incoming = incoming?;
+                    if greetings.len() < MAX_GREETINGS {
+                        greetings.spawn(greet(incoming, expected.to_vec()));
+                    }
+                }
+                Some(greeted) = greetings.join_next() => {
+                    if let Ok(Some((connection, send, receive))) = greeted {
+                        self.keep(connection, send, receive).await;
+                        return Some(());
+                    }
+                }
+            }
         }
     }
 
@@ -184,9 +215,16 @@ unsafe extern "C" fn saltus_iroh_address(
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn saltus_iroh_accept(iroh: *const Iroh) -> i32 {
+unsafe extern "C" fn saltus_iroh_accept(
+    iroh: *const Iroh,
+    expected: *const u8,
+    length: usize,
+) -> i32 {
     let iroh = unsafe { &*iroh };
-    iroh.run(iroh.accept()).map_or_else(|code| code, |()| 0)
+    let expected = unsafe { slice::from_raw_parts(expected, length) };
+
+    iroh.run(iroh.accept(expected))
+        .map_or_else(|code| code, |()| 0)
 }
 
 #[unsafe(no_mangle)]

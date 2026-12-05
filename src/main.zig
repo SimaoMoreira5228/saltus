@@ -18,6 +18,7 @@ const pairing = @import("contacts/pair.zig");
 const identities = @import("contacts/identity.zig");
 const keys = @import("wormhole/keys.zig");
 const sessions = @import("wormhole/session.zig");
+const tickets = @import("ticket.zig");
 const transit = @import("wormhole/transit.zig");
 
 const Io = std.Io;
@@ -26,8 +27,9 @@ const usage =
     \\usage:
     \\  saltus send <files or folders>          code, or pick a nearby device
     \\  saltus send --text <message>
+    \\  saltus send --ticket <files or folders>  a long string instead of a code, no server
     \\  saltus send --to <contact|nearby name|ip[:port]> <files or folders | --text message>
-    \\  saltus receive [code]                   no code: type one, or accept a nearby device
+    \\  saltus receive [code|ticket]            neither: type one, or accept a nearby device
     \\  saltus receive --nearby
     \\  saltus nearby
     \\  saltus pair [code]                      make a contact, once, with a code
@@ -56,6 +58,7 @@ const Options = struct {
     name: ?[]const u8 = null,
     nearby: bool = false,
     code_only: bool = false,
+    ticket: bool = false,
     output: []const u8 = ".",
     yes: bool = false,
     replace: bool = false,
@@ -92,6 +95,8 @@ const Options = struct {
                 options.name = try value(args, &i);
             } else if (is(arg, "--code")) {
                 options.code_only = true;
+            } else if (is(arg, "--ticket")) {
+                options.ticket = true;
             } else if (is(arg, "--nearby")) {
                 options.nearby = true;
             } else if (is(arg, "--text")) {
@@ -128,6 +133,10 @@ const Options = struct {
         const transfers = options.command == .send or options.command == .receive;
         const takes_code = transfers and options.to == null and !options.nearby;
         if (options.code_only and !takes_code) {
+            return error.Usage;
+        }
+        const alone = options.command == .send and options.to == null and !options.code_only;
+        if (options.ticket and !alone) {
             return error.Usage;
         }
         if (options.to != null and options.command != .send) {
@@ -175,7 +184,9 @@ pub fn main(init: std.process.Init) !u8 {
     };
 
     const result = switch (options.command) {
-        .send => if (options.to) |target|
+        .send => if (options.ticket)
+            sendTicket(console, arena, options)
+        else if (options.to) |target|
             sendTo(console, arena, options, init.environ_map, target)
         else
             send(console, arena, options, init.environ_map),
@@ -203,6 +214,15 @@ pub fn main(init: std.process.Init) !u8 {
     };
 
     return 0;
+}
+
+fn sendTicket(console: Console, arena: std.mem.Allocator, options: Options) !void {
+    const relay = if (options.relay) |text| try transit.Endpoint.parse(text) else null;
+    const source: sending.Source = if (options.text) |text|
+        .{ .text = text }
+    else
+        try .fromPaths(console.io, arena, options.operands);
+    try tickets.send(console, arena, transit.usesPublicRelays(relay), source);
 }
 
 // NOTE: a contact's name wins over a nearby device that calls itself the same.
@@ -357,7 +377,7 @@ fn receive(
 ) !void {
     const io = console.io;
     const relay = if (options.relay) |text| try transit.Endpoint.parse(text) else null;
-    var code_buffer: [256]u8 = undefined;
+    var code_buffer: [2048]u8 = undefined;
     const listens = options.operands.len == 0 and !options.code_only and !options.verify and
         try console.interactive();
     const code = if (options.operands.len == 1)
@@ -388,6 +408,16 @@ fn receive(
             }),
         }
     } else try code_prompt.read(io, console.input, console.output, &code_buffer);
+
+    if (std.mem.startsWith(u8, code, tickets.prefix)) {
+        const use_relays = transit.usesPublicRelays(relay);
+        return tickets.receive(console, arena, use_relays, code, .{
+            .directory = options.output,
+            .state_directory = try stateDirectory(arena, environment),
+            .replace = options.replace,
+            .yes = options.yes,
+        });
+    }
 
     var session: sessions.Session = undefined;
     try session.join(io, arena, options.mailbox, code);
@@ -507,7 +537,8 @@ fn describe(err: anyerror) []const u8 {
         error.NameTaken => "that name is already in use",
         error.UnknownContactsCommand => "use saltus contacts [rm <name> | rename <name> <new name>]",
         error.NotPairing => "the other side is not running saltus pair",
-        error.IrohUnavailable => "contacts need iroh, which is unavailable",
+        error.IrohUnavailable => "this needs iroh, which is unavailable",
+        error.InvalidTicket => "that ticket is damaged or incomplete",
         error.NoConfigDirectory => "set HOME or XDG_CONFIG_HOME so contacts can be kept",
         error.DeviceNotFound => "no nearby device has that name; try saltus nearby",
         error.FingerprintMismatch => "the device did not present the certificate it announced",
@@ -524,6 +555,7 @@ fn describe(err: anyerror) []const u8 {
 test {
     _ = nearby;
     _ = contacts;
+    _ = tickets;
     _ = books;
     _ = race;
     _ = receiving;

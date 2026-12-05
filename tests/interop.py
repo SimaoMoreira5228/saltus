@@ -462,6 +462,45 @@ def pair_and_send(clients, root):
     assert filecmp.cmp(source, root / "from contact" / source.name, shallow=False)
 
 
+def send_by_ticket(clients, root):
+    source = root / "by ticket.bin"
+    source.write_bytes(os.urandom(300000))
+    output = root / "ticketed"
+    output.mkdir()
+    sending = subprocess.Popen(
+        [clients.saltus_command, "send", "--ticket", "--no-relay", str(source)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+
+    def receive(ticket):
+        return subprocess.run(
+            [clients.saltus_command, "receive", ticket, "--yes", "--no-relay", "-o", str(output)],
+            capture_output=True,
+            text=True,
+            timeout=TIMEOUT,
+        )
+
+    try:
+        ticket = sending.stdout.readline().removeprefix("ticket: ").strip()
+        assert ticket.startswith("saltus1"), ticket
+
+        # Characters 50 to 60 fall inside the token.
+        position = len("saltus1") + 50
+        other = "A" if ticket[position] != "A" else "B"
+        guessed = receive(ticket[:position] + other + ticket[position + 1 :])
+        assert guessed.returncode and not list(output.iterdir()), guessed.stderr
+
+        received = receive(ticket)
+        assert received.returncode == 0, received.stderr
+        sending.communicate(timeout=TIMEOUT)
+        assert sending.returncode == 0
+    finally:
+        sending.kill()
+    assert filecmp.cmp(source, output / source.name, shallow=False)
+
+
 def make_inputs(root):
     big = root / "big file ç.bin"
     big.write_bytes(os.urandom(3 * 1024 * 1024 + 7))
@@ -523,6 +562,9 @@ def run_cases(clients, root):
 
     pair_and_send(clients, root)
     print("ok  paired contacts send to each other without a code")
+
+    send_by_ticket(clients, root)
+    print("ok  a ticket serves only whoever has all of it")
 
     compare_verifiers(clients, root)
     print("ok  verifiers match and can stop a transfer")

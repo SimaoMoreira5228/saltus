@@ -90,7 +90,9 @@ pub fn receive(
 ) !void {
     defer offered.channel.close();
 
-    try console.say("from {f} (contact)", .{sessions.printable(offered.contact.name)});
+    if (offered.sender) |name| {
+        try console.say("from {f} (contact)", .{sessions.printable(name)});
+    }
     if (offered.offer.bale) |files| {
         for (files.names) |name| {
             try console.say("{f}", .{sessions.printable(name)});

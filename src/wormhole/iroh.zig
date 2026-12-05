@@ -53,11 +53,15 @@ pub const Endpoint = struct {
     }
 
     // NOTE: like `connect`, blocks without being an `Io` cancelation point; only `cancel` ends it.
-    pub fn accept(endpoint: *Endpoint) !void {
+    // SECURITY: only a peer whose stream begins with `expected` is accepted.
+    pub fn accept(endpoint: *Endpoint, expected: []const u8) !void {
         if (!enabled) {
             unreachable;
         }
-        try check(c.saltus_iroh_accept(endpoint.raw()));
+        try check(c.saltus_iroh_accept(endpoint.raw(), expected.ptr, expected.len));
+        // SECURITY: nothing a turned away peer sent may be read as the next one's.
+        endpoint.reader.seek = 0;
+        endpoint.reader.end = 0;
     }
 
     pub fn connect(endpoint: *Endpoint, peer: []const u8) !void {
@@ -162,3 +166,49 @@ pub const Endpoint = struct {
         }
     }
 };
+
+const Greeting = struct {
+    endpoint: *Endpoint,
+    address: []const u8,
+    bytes: []const u8,
+
+    fn send(greeting: Greeting) !void {
+        try greeting.endpoint.connect(greeting.address);
+        try greeting.endpoint.writer.writeAll(greeting.bytes);
+        try greeting.endpoint.writer.flush();
+    }
+};
+
+test "peers that are silent or wrong do not hold up the right one" {
+    if (!enabled) {
+        return error.SkipZigTest;
+    }
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+
+    const host: *Endpoint = try .open(allocator, false, null);
+    defer host.close();
+    const address = try host.address(try allocator.alloc(u8, max_address));
+    var accepting = try io.concurrent(Endpoint.accept, .{ host, "token" });
+
+    const silent: *Endpoint = try .open(allocator, false, null);
+    defer silent.close();
+    try silent.connect(address);
+    const wrong: *Endpoint = try .open(allocator, false, null);
+    defer wrong.close();
+    try Greeting.send(.{ .endpoint = wrong, .address = address, .bytes = "guess" });
+
+    const started: Io.Timestamp = .now(io, .awake);
+    const right: *Endpoint = try .open(allocator, false, null);
+    defer right.close();
+    try Greeting.send(.{ .endpoint = right, .address = address, .bytes = "tokenhello" });
+    try accepting.await(io);
+    try std.testing.expect(started.untilNow(io, .awake).toSeconds() < 5);
+
+    var received: [5]u8 = undefined;
+    try host.reader.readSliceAll(&received);
+    try std.testing.expectEqualStrings("hello", &received);
+}

@@ -13,7 +13,7 @@ saltus_iroh *saltus_iroh_open(bool use_relays, const uint8_t *secret_key);
 
 intptr_t saltus_iroh_address(saltus_iroh *iroh, uint8_t *out, size_t capacity);
 
-int saltus_iroh_accept(saltus_iroh *iroh);
+int saltus_iroh_accept(saltus_iroh *iroh, const uint8_t *expected, size_t length);
 
 int saltus_iroh_connect(saltus_iroh *iroh, const uint8_t *address, size_t length);
 
