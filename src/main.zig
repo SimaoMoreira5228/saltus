@@ -1,5 +1,7 @@
 const std = @import("std");
 
+const Channel = @import("transfer/channel.zig").Channel;
+const chunks = @import("transfer/chunks.zig");
 const receiving = @import("transfer/receive.zig");
 const sending = @import("transfer/send.zig");
 const codes = @import("wormhole/code.zig");
@@ -17,6 +19,7 @@ const usage =
     \\options:
     \\  -o, --output <dir>      where received files go (default: current directory)
     \\  -y, --yes               accept the offer without asking
+    \\  --replace               overwrite files that differ from the received ones
     \\  --mailbox <ws url>      mailbox server
     \\  --transit <host:port>   transit relay
     \\  --no-relay              direct connections only
@@ -31,6 +34,7 @@ const Options = struct {
     text: ?[]const u8 = null,
     output: []const u8 = ".",
     yes: bool = false,
+    replace: bool = false,
     mailbox: []const u8 = sessions.public_mailbox,
     relay: ?[]const u8 = transit.public_relay,
 
@@ -48,6 +52,8 @@ const Options = struct {
             const arg: []const u8 = args[i];
             if (is(arg, "-y") or is(arg, "--yes")) {
                 options.yes = true;
+            } else if (is(arg, "--replace")) {
+                options.replace = true;
             } else if (is(arg, "--no-relay")) {
                 options.relay = null;
             } else if (is(arg, "-o") or is(arg, "--output")) {
@@ -131,7 +137,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     const result = switch (options.command) {
         .send => send(console, arena, options, temporaryDirectory(init.environ_map)),
-        .receive => receive(console, arena, options),
+        .receive => receive(console, arena, options, init.environ_map),
     };
     result catch |err| {
         std.log.err("{s}", .{describe(err)});
@@ -152,10 +158,7 @@ fn send(
     const source: sending.Source = if (options.text) |text|
         .{ .text = text }
     else
-        .{ .path = options.operand.? };
-
-    const prepared: sending.Prepared = try .init(io, arena, source, temporary_directory);
-    defer prepared.deinit(io);
+        try .fromPath(io, arena, options.operand.?);
 
     var session: sessions.Session = undefined;
     try session.create(io, arena, options.mailbox, codes.default_word_count);
@@ -167,13 +170,22 @@ fn send(
 
     const progress = std.Progress.start(io, .{});
     defer progress.end();
-    try sending.run(io, &session, &prepared, relay, progress);
+    const sending_options: sending.Options = .{
+        .relay = relay,
+        .temporary_directory = temporary_directory,
+    };
+    try sending.run(io, &session, source, sending_options, progress);
 
     session.mood = .happy;
     std.log.info("sent", .{});
 }
 
-fn receive(console: Console, arena: std.mem.Allocator, options: Options) !void {
+fn receive(
+    console: Console,
+    arena: std.mem.Allocator,
+    options: Options,
+    environment: *const std.process.Environ.Map,
+) !void {
     const io = console.io;
     const relay = if (options.relay) |text| try transit.Endpoint.parse(text) else null;
     const code = options.operand orelse try arena.dupe(u8, try console.ask("code: "));
@@ -191,6 +203,20 @@ fn receive(console: Console, arena: std.mem.Allocator, options: Options) !void {
             session.mood = .happy;
             return;
         },
+        .chunks => {
+            const target: chunks.Target = .{
+                .directory = options.output,
+                .state_directory = try stateDirectory(arena, environment),
+                .replace = options.replace,
+            };
+            const peer = incoming.peer.?;
+            const channel: *Channel = try .accept(io, &session, peer, relay);
+            defer channel.close();
+
+            try receiveChunks(console, arena, options, channel, target);
+            session.mood = .happy;
+            return;
+        },
         .file => {
             const file = incoming.offer.file.?;
             try console.say("file {f}, {Bi:.1}", .{ sessions.printable(file.filename), file.filesize });
@@ -205,17 +231,65 @@ fn receive(console: Console, arena: std.mem.Allocator, options: Options) !void {
         },
     }
 
-    if (!options.yes and !std.ascii.eqlIgnoreCase(try console.ask("accept? [y/N] "), "y")) {
+    if (!try confirmed(console, options)) {
         try receiving.Incoming.reject(&session);
         return error.Rejected;
     }
 
     const progress = std.Progress.start(io, .{});
     defer progress.end();
-    try incoming.accept(io, &session, options.output, relay, progress);
+    try incoming.accept(io, &session, options.output, options.replace, relay, progress);
 
     session.mood = .happy;
     std.log.info("received", .{});
+}
+
+fn receiveChunks(
+    console: Console,
+    arena: std.mem.Allocator,
+    options: Options,
+    channel: *Channel,
+    target: chunks.Target,
+) !void {
+    const offered: chunks.Offered = try .receive(arena, channel);
+    for (offered.names) |name| {
+        try console.say("{f}", .{sessions.printable(name)});
+    }
+    try console.say("{d} files, {Bi:.1}", .{ offered.files, offered.bytes });
+
+    if (!try confirmed(console, options)) {
+        try chunks.reject(channel);
+        return error.Rejected;
+    }
+
+    const progress = std.Progress.start(console.io, .{});
+    defer progress.end();
+    const report = try chunks.accept(console.io, arena, channel, offered, target, progress);
+
+    std.log.info("received {Bi:.1}, {Bi:.1} already here", .{
+        report.received_bytes,
+        report.reused_bytes,
+    });
+}
+
+fn confirmed(console: Console, options: Options) !bool {
+    if (options.yes) {
+        return true;
+    }
+
+    return std.ascii.eqlIgnoreCase(try console.ask("accept? [y/N] "), "y");
+}
+
+fn stateDirectory(
+    arena: std.mem.Allocator,
+    environment: *const std.process.Environ.Map,
+) ![]const u8 {
+    if (environment.get("XDG_STATE_HOME") orelse environment.get("LOCALAPPDATA")) |base| {
+        return std.fs.path.join(arena, &.{ base, "saltus", "partial" });
+    }
+
+    const home = environment.get("HOME") orelse return error.NoStateDirectory;
+    return std.fs.path.join(arena, &.{ home, ".local", "state", "saltus", "partial" });
 }
 
 fn temporaryDirectory(environment: *const std.process.Environ.Map) []const u8 {
@@ -230,6 +304,8 @@ fn describe(err: anyerror) []const u8 {
         error.InvalidCode => "a code looks like 7-guitarist-revenge",
         error.PeerUnreachable => "could not connect to the other side",
         error.Rejected => "transfer rejected",
+        error.EndOfStream, error.ReadFailed, error.WriteFailed => "the connection was lost",
+        error.NoStateDirectory => "set HOME or XDG_STATE_HOME so transfers can resume",
         error.UnsupportedSource => "only files and folders can be sent",
         error.BaleFailed, error.PeerFailed, error.MailboxRefused => "transfer failed",
         else => @errorName(err),
@@ -239,9 +315,11 @@ fn describe(err: anyerror) []const u8 {
 test {
     _ = receiving;
     _ = sending;
+    _ = chunks;
     _ = codes;
     _ = sessions;
     _ = transit;
+    _ = @import("transfer/message.zig");
     _ = @import("wormhole/keys.zig");
     _ = @import("wormhole/records.zig");
     _ = @import("wormhole/spake2.zig");

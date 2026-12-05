@@ -60,8 +60,8 @@ pub fn packDirectory(
 pub const Destination = struct {
     handle: ?*bale.bale_destination,
 
-    pub fn open(directory: [:0]const u8) !Destination {
-        const policy = std.mem.zeroes(bale.bale_extract_policy);
+    pub fn open(directory: [:0]const u8, replace: bool) !Destination {
+        const policy = extractPolicy(replace);
         var failure: bale.bale_error = undefined;
         var handle: ?*bale.bale_destination = null;
         try check(bale.bale_destination_open(directory, &policy, &handle, &failure), &failure);
@@ -102,7 +102,19 @@ pub const Destination = struct {
     }
 };
 
-pub fn extractZip(zip_path: [:0]const u8, destination: [:0]const u8, max_bytes: u64) !void {
+pub fn extractPolicy(replace: bool) bale.bale_extract_policy {
+    var policy = std.mem.zeroes(bale.bale_extract_policy);
+    policy.overwrite = if (replace) bale.BALE_OVERWRITE_REPLACE else bale.BALE_OVERWRITE_NEVER;
+    policy.symlinks = bale.BALE_SYMLINKS_SKIP;
+    return policy;
+}
+
+pub fn extractZip(
+    zip_path: [:0]const u8,
+    destination: [:0]const u8,
+    max_bytes: u64,
+    replace: bool,
+) !void {
     var limits = std.mem.zeroes(bale.bale_limits);
     // NOTE: zero selects bale's default limit, so an empty offer still has to bound the total.
     limits.max_total_bytes = @max(max_bytes, 1);
@@ -112,7 +124,7 @@ pub fn extractZip(zip_path: [:0]const u8, destination: [:0]const u8, max_bytes: 
     try check(bale.bale_zip_open(zip_path, &limits, &zip, &failure), &failure);
     defer bale.bale_zip_destroy(zip);
 
-    var policy = std.mem.zeroes(bale.bale_extract_policy);
+    var policy = extractPolicy(replace);
     policy.limits = limits;
     try check(bale.bale_zip_extract_start(zip, destination, &policy, &failure), &failure);
 
@@ -122,7 +134,7 @@ pub fn extractZip(zip_path: [:0]const u8, destination: [:0]const u8, max_bytes: 
     }
 }
 
-fn check(status: anytype, failure: *const bale.bale_error) !void {
+pub fn check(status: anytype, failure: *const bale.bale_error) !void {
     if (status == bale.BALE_OK) {
         return;
     }

@@ -1,16 +1,15 @@
 const std = @import("std");
 
-const keys = @import("../wormhole/keys.zig");
-const records = @import("../wormhole/records.zig");
 const sessions = @import("../wormhole/session.zig");
 const transit = @import("../wormhole/transit.zig");
+const Channel = @import("channel.zig").Channel;
 const disk = @import("disk.zig");
 
 const Io = std.Io;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const Session = sessions.Session;
 
-pub const Kind = enum { text, file, directory };
+pub const Kind = enum { text, file, directory, chunks };
 
 pub const Incoming = struct {
     kind: Kind,
@@ -37,6 +36,9 @@ pub const Incoming = struct {
             if (peer == null) {
                 continue;
             }
+            if (known.bale != null) {
+                return .{ .kind = .chunks, .offer = known, .peer = peer };
+            }
             if (known.file != null) {
                 return .{ .kind = .file, .offer = known, .peer = peer };
             }
@@ -61,6 +63,7 @@ pub const Incoming = struct {
         io: Io,
         session: *Session,
         directory: []const u8,
+        replace: bool,
         relay: ?transit.Endpoint,
         progress: std.Progress.Node,
     ) !void {
@@ -69,24 +72,16 @@ pub const Incoming = struct {
         const name = try entryName(arena, switch (incoming.kind) {
             .file => incoming.offer.file.?.filename,
             .directory => incoming.offer.directory.?.dirname,
-            .text => unreachable,
+            .text, .chunks => unreachable,
         });
 
         try Io.Dir.cwd().createDirPath(io, directory);
-        var destination: disk.Destination = try .open(root);
+        var destination: disk.Destination = try .open(root, replace);
         defer destination.close();
 
-        var route: transit.Transit = try .open(io, arena, .receiver, session.transitKey(), relay);
-        defer route.close(io);
-
-        try session.send(.{ .transit = route.info });
-        try session.send(.{ .answer = sessions.Answer{ .file_ack = "ok" } });
-
-        const link = try route.connect(io, incoming.peer.?);
-        defer link.stream.close(io);
-        std.log.info("receiving over {t} connection", .{link.route});
-
-        var body: Body = try .init(io, session, link.stream);
+        const channel: *Channel = try .accept(io, session, incoming.peer.?, relay);
+        defer channel.close();
+        var body: Body = .{ .channel = channel, .hasher = .init(.{}) };
 
         if (incoming.kind == .file) {
             try destination.beginFile(name);
@@ -109,42 +104,15 @@ pub const Incoming = struct {
 
         try destination.createDirectory(name);
         const target = try std.fs.path.join(arena, &.{ directory, name });
-        try disk.extractZip(zip_path, try arena.dupeSentinel(u8, target, 0), offer.numbytes);
+        const target_z = try arena.dupeSentinel(u8, target, 0);
+        try disk.extractZip(zip_path, target_z, offer.numbytes, replace);
         try body.acknowledge();
     }
 };
 
 const Body = struct {
-    incoming: records.RecordReader,
-    outgoing: records.RecordWriter,
+    channel: *Channel,
     hasher: Sha256,
-    reader: *Io.net.Stream.Reader,
-    writer: *Io.net.Stream.Writer,
-
-    fn init(io: Io, session: *Session, connection: Io.net.Stream) !Body {
-        const arena = session.arena;
-        const key = session.transitKey();
-        const reader = try arena.create(Io.net.Stream.Reader);
-        const writer = try arena.create(Io.net.Stream.Writer);
-        reader.* = connection.reader(io, try arena.alloc(u8, 64 * 1024));
-        writer.* = connection.writer(io, &.{});
-
-        return .{
-            .incoming = try .init(
-                arena,
-                &reader.interface,
-                keys.derive(key, "transit_record_sender_key"),
-            ),
-            .outgoing = try .init(
-                arena,
-                &writer.interface,
-                keys.derive(key, "transit_record_receiver_key"),
-            ),
-            .hasher = .init(.{}),
-            .reader = reader,
-            .writer = writer,
-        };
-    }
 
     // SECURITY: the peer never gets to write more than the size the user agreed to.
     fn copy(body: *Body, size: u64, sink: anytype, progress: std.Progress.Node) !void {
@@ -153,7 +121,7 @@ const Body = struct {
 
         var received: u64 = 0;
         while (received < size) {
-            const data = try body.incoming.next();
+            const data = try body.channel.incoming.next();
             if (data.len > size - received) {
                 return error.TooMuchData;
             }
@@ -167,12 +135,13 @@ const Body = struct {
 
     fn acknowledge(body: *Body) !void {
         const digest = std.fmt.bytesToHex(body.hasher.finalResult(), .lower);
+        const outgoing = &body.channel.outgoing;
         const ack = std.fmt.bufPrint(
-            body.outgoing.payload(),
+            outgoing.payload(),
             "{{\"ack\":\"ok\",\"sha256\":\"{s}\"}}",
             .{&digest},
         ) catch unreachable;
-        try body.outgoing.send(ack.len);
+        try outgoing.send(ack.len);
     }
 };
 

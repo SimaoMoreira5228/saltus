@@ -53,14 +53,16 @@ class Clients:
         operand = ["--text", what] if text else [what]
         return [*self.wormhole_prefix, "send", "--hide-progress", f"--code={code}", *operand]
 
-    def receive(self, client, code, output):
+    def receive(self, client, code, output, replace=False):
         if client == "saltus":
             options = ["--yes", "--output", str(output), *self.saltus_options]
+            if replace:
+                options.append("--replace")
             return [self.saltus_command, "receive", code, *options]
         return [*self.wormhole_prefix, "receive", "--hide-progress", "--accept-file", code]
 
 
-def transfer(clients, sender, receiver, what, output, text=False):
+def transfer(clients, sender, receiver, what, output, text=False, replace=False, fails=False):
     code = f"{random.randint(100, 999)}-test-words"
     sending = subprocess.Popen(
         clients.send(sender, code, what, text),
@@ -74,7 +76,7 @@ def transfer(clients, sender, receiver, what, output, text=False):
 
         try:
             received = subprocess.run(
-                clients.receive(receiver, code, output),
+                clients.receive(receiver, code, output, replace),
                 cwd=output,
                 capture_output=True,
                 text=True,
@@ -91,12 +93,40 @@ def transfer(clients, sender, receiver, what, output, text=False):
     finally:
         sending.kill()
 
-    if sending.returncode or received.returncode:
+    outcomes = (bool(sending.returncode), bool(received.returncode))
+    if outcomes != (fails, fails):
         raise AssertionError(
             f"sender {sending.returncode}: {sent_out}{sent_err}\n"
             f"receiver {received.returncode}: {received.stdout}{received.stderr}"
         )
-    return received.stdout
+    return received.stdout + received.stderr
+
+
+def resume_and_reuse(clients, root):
+    folder = root / "photos"
+    folder.mkdir()
+    unchanged = folder / "unchanged.bin"
+    unchanged.write_bytes(os.urandom(2 * 1024 * 1024))
+    edited = folder / "edited.txt"
+    edited.write_text("first")
+
+    output = root / "resumed"
+    (output / "photos").mkdir(parents=True)
+    (output / "photos" / "edited.txt").write_text("in the way")
+
+    transfer(clients, "saltus", "saltus", str(folder), output, fails=True)
+    assert (output / "photos" / "edited.txt").read_text() == "in the way"
+
+    report = transfer(clients, "saltus", "saltus", str(folder), output, replace=True)
+    assert "received 0B" in report, report
+    assert_same_tree(folder, output / "photos")
+    print("ok  saltus -> saltus: resumes after a failed commit")
+
+    edited.write_text("second")
+    report = transfer(clients, "saltus", "saltus", str(folder), output, replace=True)
+    assert "received 6B" in report, report
+    assert_same_tree(folder, output / "photos")
+    print("ok  saltus -> saltus: sends only what changed")
 
 
 def reject_wrong_code(clients, receiver, output):
@@ -168,6 +198,8 @@ def run_cases(clients, root):
         assert not leftovers, leftovers
         print(f"ok  {name}: folder")
 
+    resume_and_reuse(clients, root)
+
     for receiver in ("saltus", "wormhole"):
         reject_wrong_code(clients, receiver, root)
         print(f"ok  saltus -> {receiver}: wrong code refused")
@@ -183,6 +215,7 @@ def main():
     mailbox_port, relay_port = free_port(), free_port()
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
+        os.environ["XDG_STATE_HOME"] = str(root / "state")
         servers = [
             [
                 "wormhole-mailbox",

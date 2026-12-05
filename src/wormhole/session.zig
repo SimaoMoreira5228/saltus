@@ -9,6 +9,8 @@ const transit = @import("transit.zig");
 pub const app_id = "lothar.com/wormhole/text-or-file-xfer";
 pub const public_mailbox = "ws://relay.magic-wormhole.io:4000/v1";
 
+const chunks_payload = "bale-chunks-v1";
+
 pub const FileOffer = struct {
     filename: []const u8,
     filesize: u64,
@@ -22,7 +24,10 @@ pub const DirectoryOffer = struct {
     numfiles: u64,
 };
 
+pub const BaleOffer = struct {};
+
 pub const Offer = struct {
+    bale: ?BaleOffer = null,
     message: ?[]const u8 = null,
     file: ?FileOffer = null,
     directory: ?DirectoryOffer = null,
@@ -31,6 +36,27 @@ pub const Offer = struct {
 pub const Answer = struct {
     message_ack: ?[]const u8 = null,
     file_ack: ?[]const u8 = null,
+};
+
+const Version = struct {
+    app_versions: struct {
+        saltus: ?u32 = null,
+        payload: []const []const u8 = &.{},
+    } = .{},
+
+    fn takesChunks(version: Version) bool {
+        if (version.app_versions.saltus == null) {
+            return false;
+        }
+
+        for (version.app_versions.payload) |payload| {
+            if (std.mem.eql(u8, payload, chunks_payload)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
 };
 
 pub const Message = struct {
@@ -50,6 +76,7 @@ pub const Session = struct {
     sent: u32,
     received: u32,
     mood: mailboxes.Mood,
+    peer_takes_chunks: bool,
 
     // NOTE: `session` must not move until `close`, for `create` and `join` alike.
     pub fn create(
@@ -99,14 +126,23 @@ pub const Session = struct {
         const body = try session.parse(Pake, try session.unhex(theirs.body));
         session.key = try spake.finish(try session.unhex(body.pake_v1));
 
-        try session.sendPhase("version", "{\"app_versions\":{}}");
-        _ = session.receivePhase("version") catch |err| {
+        const ours: Version = .{
+            .app_versions = .{
+                .saltus = 1,
+                .payload = &.{chunks_payload},
+            },
+        };
+        const advertised = try std.json.Stringify.valueAlloc(session.arena, ours, .{});
+        try session.sendPhase("version", advertised);
+
+        const theirs_version = session.receivePhase("version") catch |err| {
             if (err == error.DecryptionFailed) {
                 session.mood = .scary;
                 return error.WrongCode;
             }
             return err;
         };
+        session.peer_takes_chunks = (try session.parse(Version, theirs_version)).takesChunks();
     }
 
     pub fn send(session: *Session, message: anytype) !void {
@@ -149,6 +185,7 @@ pub const Session = struct {
         session.sent = 0;
         session.received = 0;
         session.mood = .errory;
+        session.peer_takes_chunks = false;
         try session.mailbox.connect(io, arena, url, app_id);
     }
 
