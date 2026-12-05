@@ -20,6 +20,10 @@ pub const Console = struct {
         return std.mem.trim(u8, line, " \t\r");
     }
 
+    pub fn interactive(console: Console) !bool {
+        return try Io.File.stdin().isTty(console.io) and try Io.File.stdout().isTty(console.io);
+    }
+
     pub fn confirmed(console: Console, yes: bool) !bool {
         if (yes) {
             return true;

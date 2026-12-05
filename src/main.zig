@@ -4,6 +4,7 @@ const Channel = @import("transfer/channel.zig").Channel;
 const chunks = @import("transfer/chunks.zig");
 const code_prompt = @import("code_prompt.zig");
 const Console = @import("console.zig").Console;
+const listening = @import("localsend/receive.zig");
 const nearby = @import("nearby.zig");
 const race = @import("race.zig");
 const qr_code = @import("qr_code.zig");
@@ -22,12 +23,12 @@ const usage =
     \\  saltus send <files or folders>          code, or pick a nearby device
     \\  saltus send --text <message>
     \\  saltus send --to <name|ip[:port]> <files or folders | --text message>
-    \\  saltus receive [code]
+    \\  saltus receive [code]                   no code: type one, or accept a nearby device
     \\  saltus receive --nearby
     \\  saltus nearby
     \\
     \\options:
-    \\  --code                  wormhole code only, without looking for nearby devices
+    \\  --code                  wormhole code only, without nearby devices
     \\  --name <name>           how nearby devices see this one (default: host name)
     \\  -o, --output <dir>      where received files go (default: current directory)
     \\  -y, --yes               accept the offer without asking
@@ -112,7 +113,8 @@ const Options = struct {
         if (options.command == .nearby and (has_text or has_path)) {
             return error.Usage;
         }
-        if (options.code_only and (options.command != .send or options.to != null)) {
+        const takes_code = options.command != .nearby and options.to == null and !options.nearby;
+        if (options.code_only and !takes_code) {
             return error.Usage;
         }
         if (options.to != null and options.command != .send) {
@@ -220,15 +222,14 @@ fn send(
     try console.say("code: {s}", .{session.code});
     try console.say("on the other side: saltus receive {s}", .{session.code});
     // NOTE: a nearby device has no verifier to compare, so `--verify` keeps to the code.
-    const picks_nearby = !options.code_only and !options.verify and
-        try Io.File.stdin().isTty(io) and try Io.File.stdout().isTty(io);
+    const picks_nearby = !options.code_only and !options.verify and try console.interactive();
     var meter: Meter = try .init(io);
     if (picks_nearby) {
         const own = try nearby.alias(arena, .{
             .name = options.name,
             .environment = environment,
         });
-        var winner = try race.run(console, arena, &session, own, content(options));
+        var winner = try race.send(console, arena, &session, own, content(options));
         switch (winner) {
             .code => {},
             .nearby => |*proposal| {
@@ -265,10 +266,21 @@ fn receive(
     const io = console.io;
     const relay = if (options.relay) |text| try transit.Endpoint.parse(text) else null;
     var code_buffer: [256]u8 = undefined;
+    const listens = options.operands.len == 0 and !options.code_only and !options.verify and
+        try console.interactive();
     const code = if (options.operands.len == 1)
         options.operands[0]
-    else
-        try code_prompt.read(io, console.input, console.output, &code_buffer);
+    else if (listens) code: {
+        const nearby_options: listening.Options = .{
+            .alias = try nearby.alias(arena, .{
+                .name = options.name,
+                .environment = environment,
+            }),
+            .directory = options.output,
+            .replace = options.replace,
+        };
+        break :code try race.receive(console, arena, nearby_options, &code_buffer) orelse return;
+    } else try code_prompt.read(io, console.input, console.output, &code_buffer);
 
     var session: sessions.Session = undefined;
     try session.join(io, arena, options.mailbox, code);

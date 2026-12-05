@@ -1,10 +1,15 @@
 const std = @import("std");
 
+const code_prompt = @import("code_prompt.zig");
 const Console = @import("console.zig").Console;
 const Client = @import("localsend/client.zig").Client;
 const discovery = @import("localsend/discovery.zig");
+const protocol = @import("localsend/protocol.zig");
+const receiving = @import("localsend/receive.zig");
 const sending = @import("localsend/send.zig");
 const tls = @import("localsend/tls.zig");
+const nearby = @import("nearby.zig");
+const Meter = @import("transfer/meter.zig").Meter;
 const sessions = @import("wormhole/session.zig");
 
 const Io = std.Io;
@@ -21,7 +26,7 @@ const Outcome = union(enum) {
 };
 
 // NOTE: whoever accepts first wins; the code stays valid while a nearby device is still deciding.
-pub fn run(
+pub fn send(
     console: Console,
     arena: std.mem.Allocator,
     session: *sessions.Session,
@@ -57,6 +62,100 @@ pub fn run(
                 return .{ .nearby = proposal };
             },
         }
+    }
+}
+
+// NOTE: an offer waits at the gate until the code prompt has let go of the terminal.
+const Gate = struct {
+    io: Io,
+    offered: Io.Event = .unset,
+    granted: Io.Event = .unset,
+};
+
+const GatedPrompt = struct {
+    gate: *Gate,
+    prompt: nearby.Prompt,
+
+    pub fn accept(
+        gated: GatedPrompt,
+        sender: []const u8,
+        files: []const protocol.File,
+        total: u64,
+        message: bool,
+    ) !bool {
+        const gate = gated.gate;
+        gate.offered.set(gate.io);
+        try gate.granted.wait(gate.io);
+        return gated.prompt.accept(sender, files, total, message);
+    }
+};
+
+const Waiting = union(enum) {
+    code: anyerror![]const u8,
+    offer: Io.Cancelable!void,
+};
+
+// SECURITY: `--yes` never reaches here, as anyone on the network can make a nearby offer.
+pub fn receive(
+    console: Console,
+    arena: std.mem.Allocator,
+    options: receiving.Options,
+    code_buffer: []u8,
+) !?[]const u8 {
+    const io = console.io;
+    var gate: Gate = .{ .io = io };
+    const prompt: GatedPrompt = .{
+        .gate = &gate,
+        .prompt = .{ .console = console, .yes = false },
+    };
+
+    var meter: Meter = try .init(io);
+    var listener: receiving.Listener(GatedPrompt) = undefined;
+    listener.open(io, arena, options, prompt, &meter) catch |err| {
+        std.log.warn("nearby devices are unavailable: {t}", .{err});
+        return try code_prompt.read(io, console.input, console.output, code_buffer);
+    };
+    defer listener.close();
+
+    while (true) {
+        gate.offered.reset();
+        gate.granted.reset();
+        var serving = try io.concurrent(receiving.Listener(GatedPrompt).serve, .{&listener});
+        defer serving.cancel(io) catch |err| {
+            if (err != error.Canceled) {
+                std.log.debug("stopped listening: {t}", .{err});
+            }
+        };
+
+        {
+            var results: [2]Waiting = undefined;
+            var select: Io.Select(Waiting) = .init(io, &results);
+            defer select.cancelDiscard();
+
+            try select.concurrent(.code, code_prompt.read, .{
+                io,
+                console.input,
+                console.output,
+                code_buffer,
+            });
+            try select.concurrent(.offer, Io.Event.wait, .{ &gate.offered, io });
+            switch (try select.await()) {
+                .code => |typed| return try typed,
+                .offer => |offered| try offered,
+            }
+        }
+
+        try console.say("", .{});
+        gate.granted.set(io);
+        serving.await(io) catch |err| {
+            if (err == error.Rejected) {
+                continue;
+            }
+            return err;
+        };
+
+        std.log.info("received", .{});
+        return null;
     }
 }
 

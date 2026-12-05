@@ -36,6 +36,11 @@ pub fn read(io: Io, input: *Io.Reader, output: *Io.Writer, buffer: []u8) ![]cons
     const raw: RawMode = try .enter(stdin.handle);
     defer raw.leave();
 
+    if (builtin.os.tag == .windows) {
+        var key_buffer: [16]u8 = undefined;
+        var keys: ConsoleKeys = .init(io, stdin.handle, &key_buffer);
+        return edit(&keys.interface, output, buffer);
+    }
     return edit(input, output, buffer);
 }
 
@@ -225,6 +230,82 @@ const WindowsRawMode = struct {
     fn leave(mode: WindowsRawMode) void {
         if (SetConsoleMode(mode.handle, mode.saved) == 0) {
             std.log.warn("could not restore the console", .{});
+        }
+    }
+};
+
+// NOTE: a canceled `ReadFile` stays pending in the Windows console and swallows the next key, so
+// this only reads events that are already there.
+const ConsoleKeys = struct {
+    const Handle = std.os.windows.HANDLE;
+
+    const signaled = 0;
+    const key_event = 1;
+    const poll_milliseconds = 50;
+
+    // NOTE: `INPUT_RECORD`, with its union taken as a `KEY_EVENT_RECORD`.
+    const Record = extern struct {
+        event_type: u16,
+        key_down: i32,
+        repeat_count: u16,
+        virtual_key: u16,
+        scan_code: u16,
+        character: u16,
+        control_keys: u32,
+    };
+
+    comptime {
+        std.debug.assert(@sizeOf(Record) == 20);
+    }
+
+    extern "kernel32" fn WaitForSingleObject(handle: Handle, milliseconds: u32) callconv(.winapi) u32;
+    extern "kernel32" fn ReadConsoleInputW(
+        handle: Handle,
+        records: *Record,
+        length: u32,
+        read_count: *u32,
+    ) callconv(.winapi) i32;
+
+    io: Io,
+    handle: Handle,
+    interface: Io.Reader,
+
+    fn init(io: Io, handle: Handle, buffer: []u8) ConsoleKeys {
+        return .{
+            .io = io,
+            .handle = handle,
+            .interface = .{
+                .vtable = &.{ .stream = stream },
+                .buffer = buffer,
+                .seek = 0,
+                .end = 0,
+            },
+        };
+    }
+
+    fn stream(reader: *Io.Reader, writer: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
+        const keys: *ConsoleKeys = @alignCast(@fieldParentPtr("interface", reader));
+        if (limit == .nothing) {
+            return 0;
+        }
+
+        while (true) {
+            keys.io.checkCancel() catch return error.ReadFailed;
+            if (WaitForSingleObject(keys.handle, poll_milliseconds) != signaled) {
+                continue;
+            }
+
+            var record: Record = undefined;
+            var count: u32 = 0;
+            if (ReadConsoleInputW(keys.handle, &record, 1, &count) == 0 or count == 0) {
+                return error.ReadFailed;
+            }
+
+            const typed = record.event_type == key_event and record.key_down != 0;
+            if (typed and record.character != 0 and record.character < 0x80) {
+                try writer.writeByte(@intCast(record.character));
+                return 1;
+            }
         }
     }
 };

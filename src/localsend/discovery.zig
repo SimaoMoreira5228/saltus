@@ -320,7 +320,7 @@ pub fn advertise(
     identity: *tls.Identity,
     alias: []const u8,
     listening_port: u16,
-) !void {
+) anyerror!void {
     var arena_state: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

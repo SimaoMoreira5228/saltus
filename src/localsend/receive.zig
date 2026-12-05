@@ -37,101 +37,120 @@ const Session = struct {
 };
 
 // NOTE: `prompt` prints the offer and says whether the user takes it.
-pub fn run(
-    io: Io,
-    arena: std.mem.Allocator,
-    options: Options,
-    prompt: anytype,
-    meter: *Meter,
-) !void {
-    const identity = try arena.create(tls.Identity);
-    try identity.generate();
-    defer identity.deinit();
-
-    try Io.Dir.cwd().createDirPath(io, options.directory);
-    var destination: disk.Destination = try .open(
-        try arena.dupeSentinel(u8, options.directory, 0),
-        options.replace,
-    );
-    defer destination.close();
-
-    var server: server_module.Server = try .listen(io, arena, identity, protocol.port);
-    defer server.deinit();
-
-    var advertising = try io.concurrent(
-        discovery.advertise,
-        .{ io, identity, options.alias, server.port() },
-    );
-    defer _ = advertising.cancel(io) catch {};
-
-    std.log.info("visible as \"{s}\" on port {d}", .{ options.alias, server.port() });
-
-    var receiver: Receiver(@TypeOf(prompt)) = .{
-        .io = io,
-        .arena = arena,
-        .info = try protocol.stringify(
-            arena,
-            protocol.Device.ours(options.alias, &identity.fingerprint, server.port()),
-        ),
-        .destination = &destination,
-        .prompt = prompt,
-        .meter = meter,
-    };
-    errdefer if (receiver.session != null) {
-        meter.end();
-    };
-
-    while (!receiver.finished) {
-        try server.serve(&receiver);
-    }
-}
-
-fn Receiver(comptime Prompt: type) type {
+pub fn Listener(comptime Prompt: type) type {
     return struct {
         io: Io,
         arena: std.mem.Allocator,
+        identity: *tls.Identity,
+        server: server_module.Server,
+        advertising: Io.Future(anyerror!void),
+        destination: disk.Destination,
         info: []const u8,
-        destination: *disk.Destination,
         prompt: Prompt,
         meter: *Meter,
-        session: ?Session = null,
-        finished: bool = false,
+        session: ?Session,
+        finished: bool,
 
         const Self = @This();
 
-        pub fn handle(receiver: *Self, exchange: *Exchange) !void {
+        // NOTE: `listener` must not move until `close`.
+        pub fn open(
+            listener: *Self,
+            io: Io,
+            arena: std.mem.Allocator,
+            options: Options,
+            prompt: Prompt,
+            meter: *Meter,
+        ) !void {
+            listener.io = io;
+            listener.arena = arena;
+            listener.prompt = prompt;
+            listener.meter = meter;
+            listener.session = null;
+            listener.finished = false;
+
+            listener.identity = try arena.create(tls.Identity);
+            try listener.identity.generate();
+            errdefer listener.identity.deinit();
+
+            try Io.Dir.cwd().createDirPath(io, options.directory);
+            listener.destination = try .open(
+                try arena.dupeSentinel(u8, options.directory, 0),
+                options.replace,
+            );
+            errdefer listener.destination.close();
+
+            listener.server = try .listen(io, arena, listener.identity, protocol.port);
+            errdefer listener.server.deinit();
+
+            const port = listener.server.port();
+            listener.info = try protocol.stringify(
+                arena,
+                protocol.Device.ours(options.alias, &listener.identity.fingerprint, port),
+            );
+            listener.advertising = try io.concurrent(
+                discovery.advertise,
+                .{ io, listener.identity, options.alias, port },
+            );
+
+            std.log.info("visible as \"{s}\" on port {d}", .{ options.alias, port });
+        }
+
+        pub fn close(listener: *Self) void {
+            listener.advertising.cancel(listener.io) catch |err| {
+                if (err != error.Canceled) {
+                    std.log.debug("could not advertise: {t}", .{err});
+                }
+            };
+            listener.server.deinit();
+            listener.destination.close();
+            listener.identity.deinit();
+        }
+
+        // NOTE: returns after one transfer; after `error.Rejected` it may be called again.
+        pub fn serve(listener: *Self) anyerror!void {
+            errdefer if (listener.session != null) {
+                listener.meter.end();
+            };
+
+            while (!listener.finished) {
+                try listener.server.serve(listener);
+            }
+        }
+
+        pub fn handle(listener: *Self, exchange: *Exchange) !void {
             const target = exchange.request.head.target;
             const path = target[0 .. std.mem.indexOfScalar(u8, target, '?') orelse target.len];
 
             if (std.mem.eql(u8, path, protocol.prepare_route)) {
-                return receiver.prepare(exchange);
+                return listener.prepare(exchange);
             }
             if (std.mem.eql(u8, path, protocol.upload_route)) {
-                return receiver.upload(exchange);
+                return listener.upload(exchange);
             }
             if (std.mem.eql(u8, path, protocol.cancel_route)) {
-                return receiver.cancel(exchange);
+                return listener.cancel(exchange);
             }
 
             const known = std.mem.eql(u8, path, protocol.info_route) or
                 std.mem.eql(u8, path, protocol.register_route);
             if (known) {
-                return exchange.reply(.ok, receiver.info);
+                return exchange.reply(.ok, listener.info);
             }
             try exchange.reply(.not_found, "{}");
         }
 
-        fn prepare(receiver: *Self, exchange: *Exchange) !void {
-            if (receiver.session != null) {
+        fn prepare(listener: *Self, exchange: *Exchange) !void {
+            if (listener.session != null) {
                 return exchange.reply(.conflict, "{}");
             }
 
             var buffer: [4096]u8 = undefined;
             const body = exchange.request.readerExpectContinue(&buffer) catch return;
-            const json = body.allocRemaining(receiver.arena, .limited(protocol.max_json)) catch {
+            const json = body.allocRemaining(listener.arena, .limited(protocol.max_json)) catch {
                 return;
             };
-            const request = protocol.parse(protocol.PrepareRequest, receiver.arena, json) catch {
+            const request = protocol.parse(protocol.PrepareRequest, listener.arena, json) catch {
                 return exchange.reply(.bad_request, "{}");
             };
 
@@ -151,20 +170,20 @@ fn Receiver(comptime Prompt: type) type {
             const message = offered.len == 1 and std.mem.startsWith(u8, first.fileType, "text/") and
                 first.preview != null and first.preview.?.len == first.size;
 
-            if (!try receiver.prompt.accept(request.info.alias, offered, total, message)) {
+            if (!try listener.prompt.accept(request.info.alias, offered, total, message)) {
                 try exchange.reply(.forbidden, "{}");
                 return error.Rejected;
             }
             if (message) {
                 try exchange.reply(.no_content, "");
-                receiver.finished = true;
+                listener.finished = true;
                 return;
             }
 
             var session: Session = .{
-                .id = randomToken(receiver.io),
+                .id = randomToken(listener.io),
                 .sender = exchange.address,
-                .files = try receiver.arena.alloc(Pending, offered.len),
+                .files = try listener.arena.alloc(Pending, offered.len),
                 .remaining = offered.len,
                 .total = total,
             };
@@ -173,17 +192,17 @@ fn Receiver(comptime Prompt: type) type {
                 .files = .{},
             };
             for (session.files, offered) |*pending, file| {
-                pending.* = .{ .file = file, .token = randomToken(receiver.io) };
-                try response.files.map.put(receiver.arena, file.id, &pending.token);
+                pending.* = .{ .file = file, .token = randomToken(listener.io) };
+                try response.files.map.put(listener.arena, file.id, &pending.token);
             }
 
-            try exchange.reply(.ok, try protocol.stringify(receiver.arena, response));
-            receiver.session = session;
-            receiver.meter.begin("receiving", total, null);
+            try exchange.reply(.ok, try protocol.stringify(listener.arena, response));
+            listener.session = session;
+            listener.meter.begin("receiving", total, null);
         }
 
-        fn upload(receiver: *Self, exchange: *Exchange) !void {
-            const pending = receiver.authorize(exchange) orelse {
+        fn upload(listener: *Self, exchange: *Exchange) !void {
+            const pending = listener.authorize(exchange) orelse {
                 return exchange.reply(.forbidden, "{}");
             };
             const size = pending.file.size;
@@ -193,16 +212,16 @@ fn Receiver(comptime Prompt: type) type {
                 }
             }
 
-            const name = try receiver.arena.dupeSentinel(u8, pending.file.fileName, 0);
-            receiver.destination.beginFile(name) catch |err| {
+            const name = try listener.arena.dupeSentinel(u8, pending.file.fileName, 0);
+            listener.destination.beginFile(name) catch |err| {
                 return fail(exchange, .internal_server_error, err);
             };
 
-            const session = &receiver.session.?;
+            const session = &listener.session.?;
             var buffer: [4096]u8 = undefined;
             const body = exchange.request.readerExpectContinue(&buffer) catch return;
             var hasher: ?Sha256 = if (pending.file.sha256 != null) .init(.{}) else null;
-            receiver.write(body, size, session.received, &hasher) catch |err| {
+            listener.write(body, size, session.received, &hasher) catch |err| {
                 return fail(exchange, .internal_server_error, err);
             };
 
@@ -212,7 +231,7 @@ fn Receiver(comptime Prompt: type) type {
                     return fail(exchange, .unprocessable_entity, error.ChecksumMismatch);
                 }
             }
-            receiver.destination.commit() catch |err| {
+            listener.destination.commit() catch |err| {
                 return fail(exchange, .internal_server_error, err);
             };
 
@@ -220,9 +239,9 @@ fn Receiver(comptime Prompt: type) type {
             session.received += size;
             session.remaining -= 1;
             if (session.remaining == 0) {
-                receiver.meter.end();
-                receiver.session = null;
-                receiver.finished = true;
+                listener.meter.end();
+                listener.session = null;
+                listener.finished = true;
             }
             try exchange.reply(.ok, "");
         }
@@ -236,7 +255,7 @@ fn Receiver(comptime Prompt: type) type {
 
         // SECURITY: the sender never gets to write more than the size the user agreed to.
         fn write(
-            receiver: *Self,
+            listener: *Self,
             body: *Io.Reader,
             size: u64,
             before: u64,
@@ -246,20 +265,20 @@ fn Receiver(comptime Prompt: type) type {
             while (received < size) {
                 const data = try body.peekGreedy(1);
                 const chunk = data[0..@intCast(@min(data.len, size - received))];
-                try receiver.destination.writeAll(chunk);
+                try listener.destination.writeAll(chunk);
                 if (hasher.*) |*computed| {
                     computed.update(chunk);
                 }
                 body.toss(chunk.len);
 
                 received += chunk.len;
-                receiver.meter.update(before + received);
+                listener.meter.update(before + received);
             }
         }
 
         // SECURITY: an upload needs the session, the file's token and the address that asked.
-        fn authorize(receiver: *Self, exchange: *const Exchange) ?*Pending {
-            const session = &(receiver.session orelse return null);
+        fn authorize(listener: *Self, exchange: *const Exchange) ?*Pending {
+            const session = &(listener.session orelse return null);
             const target = exchange.request.head.target;
             const id = protocol.queryValue(target, "sessionId") orelse return null;
             const file_id = protocol.queryValue(target, "fileId") orelse return null;
@@ -282,8 +301,8 @@ fn Receiver(comptime Prompt: type) type {
             return null;
         }
 
-        fn cancel(receiver: *Self, exchange: *Exchange) !void {
-            const session = receiver.session orelse return exchange.reply(.ok, "");
+        fn cancel(listener: *Self, exchange: *Exchange) !void {
+            const session = listener.session orelse return exchange.reply(.ok, "");
             const id = protocol.queryValue(exchange.request.head.target, "sessionId") orelse "";
             if (!std.mem.eql(u8, id, &session.id) or !sameHost(exchange.address, session.sender)) {
                 return exchange.reply(.forbidden, "{}");

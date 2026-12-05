@@ -243,7 +243,7 @@ def reject_wrong_code(clients, receiver, output):
 
 
 class Terminal:
-    """A saltus send on a terminal, which is where it offers nearby devices."""
+    """A saltus on a terminal, which is where it also deals with nearby devices."""
 
     def __init__(self, command):
         self.process_id, self.descriptor = pty.fork()
@@ -330,6 +330,56 @@ def code_or_nearby(clients, root):
     assert filecmp.cmp(source, output / source.name, shallow=False)
 
 
+def receive_from_either(clients, root):
+    source = root / "either.bin"
+    source.write_bytes(os.urandom(5000))
+    name = f"interop-box-{os.getpid()}"
+
+    def receiver(output):
+        command = [clients.saltus_command, "receive", "--yes", "--name", name]
+        return Terminal([*command, "--output", str(output), *clients.saltus_options])
+
+    output = root / "typed"
+    output.mkdir()
+    sending = subprocess.Popen(
+        [*clients.send("saltus", None, str(source), text=False), "--code"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    receiving = receiver(output)
+    try:
+        code = sending.stdout.readline().removeprefix("code: ").strip()
+        receiving.wait_for("code: ")
+        receiving.type(f"{code}\r")
+        assert receiving.finish() == 0, receiving.text
+        sending.communicate(timeout=TIMEOUT)
+    finally:
+        receiving.kill()
+        sending.kill()
+    assert filecmp.cmp(source, output / source.name, shallow=False)
+
+    output = root / "offered"
+    receiving = receiver(output)
+    try:
+        receiving.wait_for("code: ")
+        sending = subprocess.Popen(
+            [clients.saltus_command, "send", "--to", name, str(source)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            receiving.wait_for(r"accept\? ")
+            receiving.type("y\n")
+            assert receiving.finish() == 0, receiving.text
+            assert sending.wait(timeout=TIMEOUT) == 0
+        finally:
+            sending.kill()
+    finally:
+        receiving.kill()
+    assert filecmp.cmp(source, output / source.name, shallow=False)
+
+
 def make_inputs(root):
     big = root / "big file ç.bin"
     big.write_bytes(os.urandom(3 * 1024 * 1024 + 7))
@@ -385,6 +435,9 @@ def run_cases(clients, root):
 
     code_or_nearby(clients, root)
     print("ok  the code and a nearby device race to accept")
+
+    receive_from_either(clients, root)
+    print("ok  receive takes a typed code or a nearby offer, which --yes does not accept")
 
     compare_verifiers(clients, root)
     print("ok  verifiers match and can stop a transfer")

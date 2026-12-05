@@ -66,7 +66,7 @@ pub fn send(
     std.log.info("sent", .{});
 }
 
-const Prompt = struct {
+pub const Prompt = struct {
     console: Console,
     yes: bool,
 
@@ -110,7 +110,10 @@ pub fn receive(
     const prompt: Prompt = .{ .console = console, .yes = options.yes };
 
     var meter: Meter = try .init(console.io);
-    try receiving.run(console.io, arena, receiver_options, prompt, &meter);
+    var listener: receiving.Listener(Prompt) = undefined;
+    try listener.open(console.io, arena, receiver_options, prompt, &meter);
+    defer listener.close();
+    try listener.serve();
     std.log.info("received", .{});
 }
 
