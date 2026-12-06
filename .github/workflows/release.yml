@@ -1,0 +1,96 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  # NOTE: a run by hand builds every archive and publishes nothing.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-linux-musl, rust: x86_64-unknown-linux-musl, os: ubuntu-latest }
+          - { target: aarch64-linux-musl, rust: aarch64-unknown-linux-musl, os: ubuntu-latest }
+          - { target: x86_64-windows-gnu, rust: x86_64-pc-windows-gnu, os: ubuntu-latest }
+          - { target: aarch64-windows-gnu, rust: aarch64-pc-windows-gnullvm, os: ubuntu-latest }
+          - { target: x86_64-freebsd, rust: x86_64-unknown-freebsd, os: ubuntu-latest }
+          - { target: aarch64-freebsd, rust: aarch64-unknown-freebsd, os: ubuntu-latest }
+          - { target: x86_64-macos, rust: x86_64-apple-darwin, os: macos-15-intel }
+          - { target: aarch64-macos, rust: aarch64-apple-darwin, os: macos-latest }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - if: github.ref_type == 'tag'
+        run: grep -F ".version = \"${GITHUB_REF_NAME#v}\"," build.zig.zon
+
+      - uses: mlugg/setup-zig@v2.2.1
+        with:
+          version: 0.17.1
+          use-cache: false
+
+      - uses: seanmiddleditch/gha-setup-ninja@v6
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust }}
+
+      - if: runner.os == 'Linux'
+        run: cargo install --locked cargo-zigbuild
+
+      # NOTE: on a Mac the target is the host, as naming it hides the SDK's frameworks from zig.
+      - if: runner.os == 'macOS'
+        run: zig build -Doptimize=safe -Dstrip=true
+
+      - if: runner.os == 'Linux'
+        run: zig build -Doptimize=safe -Dstrip=true -Dtarget=${{ matrix.target }}
+
+      - name: Package
+        run: |
+          name="saltus-${GITHUB_REF_NAME//\//-}-${{ matrix.target }}"
+          mkdir -p "dist/$name"
+          cp LICENSE README.md zig-out/bin/saltus* "dist/$name/"
+          python3 .github/notices.py \
+            --target ${{ matrix.target }} \
+            --rust-target ${{ matrix.rust }} \
+            --output "dist/$name/THIRD-PARTY-NOTICES.txt"
+          cd dist
+          if [[ "${{ matrix.target }}" == *windows* ]]; then
+            zip -r "$name.zip" "$name"
+          else
+            tar -czf "$name.tar.gz" "$name"
+          fi
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.target }}
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - run: sha256sum * > SHA256SUMS
+        working-directory: dist
+
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

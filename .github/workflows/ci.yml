@@ -25,6 +25,22 @@ jobs:
       - uses: mlugg/setup-zig@v2.2.1
         with:
           version: 0.17.1
+          use-cache: false
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            .zig-cache
+            zig-pkg
+            ~/.cache/zig
+            ~/.cargo/bin
+            ~/.cargo/registry
+            ~/.cargo/.crates.toml
+            ~/.cargo/.crates2.json
+          key: test-${{ matrix.os }}-${{ hashFiles('build.zig.zon', 'packages/**') }}-${{ github.run_id }}
+          restore-keys: |
+            test-${{ matrix.os }}-${{ hashFiles('build.zig.zon', 'packages/**') }}-
+            test-${{ matrix.os }}-
 
       - uses: seanmiddleditch/gha-setup-ninja@v6
 
@@ -54,6 +70,22 @@ jobs:
       - uses: mlugg/setup-zig@v2.2.1
         with:
           version: 0.17.1
+          use-cache: false
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            .zig-cache
+            zig-pkg
+            ~/.cache/zig
+            ~/.cargo/bin
+            ~/.cargo/registry
+            ~/.cargo/.crates.toml
+            ~/.cargo/.crates2.json
+          key: interop-${{ hashFiles('build.zig.zon', 'packages/**') }}-${{ github.run_id }}
+          restore-keys: |
+            interop-${{ hashFiles('build.zig.zon', 'packages/**') }}-
+            interop-
 
       - uses: actions/setup-python@v7
         with:
@@ -97,6 +129,22 @@ jobs:
       - uses: mlugg/setup-zig@v2.2.1
         with:
           version: 0.17.1
+          use-cache: false
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            .zig-cache
+            zig-pkg
+            ~/.cache/zig
+            ~/.cargo/bin
+            ~/.cargo/registry
+            ~/.cargo/.crates.toml
+            ~/.cargo/.crates2.json
+          key: cross-${{ matrix.target }}-${{ hashFiles('build.zig.zon', 'packages/**') }}-${{ github.run_id }}
+          restore-keys: |
+            cross-${{ matrix.target }}-${{ hashFiles('build.zig.zon', 'packages/**') }}-
+            cross-${{ matrix.target }}-
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -104,6 +152,6 @@ jobs:
 
       - run: cargo install --locked cargo-zigbuild
 
-      - run: zig build -Doptimize=fast -Dtarget=${{ matrix.target }}
+      - run: zig build -Doptimize=safe -Dtarget=${{ matrix.target }}
 
-      - run: zig build -Doptimize=fast -Dtarget=${{ matrix.target }} -Diroh=false
+      - run: zig build -Doptimize=safe -Dtarget=${{ matrix.target }} -Diroh=false
