@@ -15,6 +15,7 @@ pub const usage =
     \\  saltus receive [code] -o -              write a file, stream or message to a pipe
     \\  saltus nearby
     \\  saltus doctor                           what works from this machine and network
+    \\  saltus version
     \\  saltus pair [code]                      make a contact, once, with a code
     \\  saltus contacts [rm <name> | rename <name> <new name>]
     \\  saltus contacts allow <name> [size]     take their offers unasked, up to a size like 2GiB
@@ -36,7 +37,7 @@ pub const usage =
     \\
 ;
 
-pub const Command = enum { send, receive, nearby, pair, contacts, inbox, doctor };
+pub const Command = enum { send, receive, nearby, pair, contacts, inbox, doctor, version };
 
 pub const Options = struct {
     command: Command,
@@ -139,7 +140,7 @@ pub const Options = struct {
             return error.Usage;
         }
         const bare = options.command == .nearby or options.command == .doctor or
-            options.command == .inbox;
+            options.command == .inbox or options.command == .version;
         if (bare and (has_text or has_path)) {
             return error.Usage;
         }

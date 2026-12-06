@@ -14,9 +14,11 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = b.option(bool, "strip", "Leave debug information out of the binary"),
     });
     module.addImport("bale", bale.module("bale"));
     module.addImport("sodium", bale.module("sodium"));
+    addVersion(b, module);
     addQrCode(b, module, target, optimize);
     addMbedtls(b, module, target, optimize);
     addMulticast(b, module, target);
@@ -31,6 +33,12 @@ pub fn build(b: *std.Build) void {
 
     const tests = b.addTest(.{ .root_module = module });
     b.step("test", "Run unit tests").dependOn(&b.addRunArtifact(tests).step);
+}
+
+fn addVersion(b: *std.Build, module: *std.Build.Module) void {
+    const package = b.addOptions();
+    package.addOption([]const u8, "version", @import("build.zig.zon").version);
+    module.addImport("package", package.createModule());
 }
 
 fn addQrCode(

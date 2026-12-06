@@ -8,6 +8,7 @@ const Console = @import("console.zig").Console;
 const doctor = @import("doctor.zig");
 const listening = @import("localsend/receive.zig");
 const nearby = @import("nearby.zig");
+const package = @import("package");
 const race = @import("race.zig");
 const qr_code = @import("qr_code.zig");
 const Meter = @import("transfer/meter.zig").Meter;
@@ -73,6 +74,7 @@ pub fn main(init: std.process.Init) !u8 {
         .pair => pair(console, arena, options, init.environ_map),
         .contacts => manageContacts(console, arena, options, init.environ_map),
         .inbox => keepInbox(console, init.gpa, arena, options, init.environ_map),
+        .version => console.say("saltus {s}", .{package.version}),
         .doctor => diagnose(console, arena, options, init.environ_map),
         .nearby => nearby.list(console, arena, .{
             .name = options.name,

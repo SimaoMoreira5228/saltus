@@ -25,7 +25,7 @@ Run `saltus` with no arguments for the rest.
 
 ## Building
 
-You need Zig 0.17.1, plus Rust for iroh.
+You need Zig 0.17.1, CMake and Ninja (for bale), plus Rust for iroh.
 
 ```sh
 zig build -Doptimize=fast               # binary in zig-out/bin
