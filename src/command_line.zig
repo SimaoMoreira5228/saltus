@@ -9,6 +9,7 @@ pub const usage =
     \\  saltus send -                           stream standard input, with a code
     \\  saltus send --text <message>
     \\  saltus send --ticket <files or folders>  a long string instead of a code, no server
+    \\  saltus send --dht <files or folders>     five words, no server, found over the DHT (experimental)
     \\  saltus send --to <contact|nearby name|ip[:port]> <files or folders | --text message>
     \\  saltus receive [code|ticket]            neither: type one, or accept a nearby device
     \\  saltus receive --nearby
@@ -49,6 +50,7 @@ pub const Options = struct {
     nearby: bool = false,
     code_only: bool = false,
     ticket: bool = false,
+    dht: bool = false,
     output: ?[]const u8 = null,
     yes: bool = false,
     replace: bool = false,
@@ -97,6 +99,8 @@ pub const Options = struct {
                 options.code_only = true;
             } else if (is(arg, "--ticket")) {
                 options.ticket = true;
+            } else if (is(arg, "--dht")) {
+                options.dht = true;
             } else if (is(arg, "--nearby")) {
                 options.nearby = true;
             } else if (is(arg, "--text")) {
@@ -118,7 +122,7 @@ pub const Options = struct {
         for (options.operands) |operand| {
             const streams = std.mem.eql(u8, operand, "-");
             const code_only = options.command == .send and options.operands.len == 1 and
-                options.to == null and !options.ticket and !options.verify;
+                options.to == null and !options.ticket and !options.dht and !options.verify;
             if (streams and !code_only) {
                 return error.Usage;
             }
@@ -150,7 +154,7 @@ pub const Options = struct {
             return error.Usage;
         }
         const alone = options.command == .send and options.to == null and !options.code_only;
-        if (options.ticket and !alone) {
+        if ((options.ticket or options.dht) and (!alone or options.ticket == options.dht)) {
             return error.Usage;
         }
         if (options.to != null and options.command != .send) {

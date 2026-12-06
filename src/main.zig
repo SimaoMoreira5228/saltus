@@ -21,6 +21,7 @@ const pairing = @import("contacts/pair.zig");
 const identities = @import("contacts/identity.zig");
 const keys = @import("wormhole/keys.zig");
 const sessions = @import("wormhole/session.zig");
+const dht = @import("dht.zig");
 const tickets = @import("ticket.zig");
 const transit = @import("wormhole/transit.zig");
 
@@ -53,8 +54,8 @@ pub fn main(init: std.process.Init) !u8 {
     }
 
     const result = switch (options.command) {
-        .send => if (options.ticket)
-            sendTicket(console, arena, options)
+        .send => if (options.ticket or options.dht)
+            sendRendezvous(console, arena, options)
         else if (options.to) |target|
             sendTo(console, arena, options, init.environ_map, target)
         else
@@ -89,13 +90,18 @@ pub fn main(init: std.process.Init) !u8 {
     return 0;
 }
 
-fn sendTicket(console: Console, arena: std.mem.Allocator, options: Options) !void {
+fn sendRendezvous(console: Console, arena: std.mem.Allocator, options: Options) !void {
     const relay = if (options.relay) |text| try transit.Endpoint.parse(text) else null;
     const source: sending.Source = if (options.text) |text|
         .{ .text = text }
     else
         try .fromPaths(console.io, arena, options.operands);
-    try tickets.send(console, arena, transit.usesPublicRelays(relay), source);
+    const use_relays = transit.usesPublicRelays(relay);
+    if (options.dht) {
+        return dht.send(console, arena, use_relays, source);
+    }
+
+    try tickets.send(console, arena, use_relays, source);
 }
 
 // NOTE: a contact's name wins over a nearby device that calls itself the same.
@@ -330,6 +336,18 @@ fn receive(
         }
     } else try code_prompt.read(io, console.input, console.output, &code_buffer);
 
+    if (dht.isCode(code)) {
+        if (options.pipes()) {
+            return error.CannotPipe;
+        }
+        return dht.receive(console, arena, transit.usesPublicRelays(relay), code, .{
+            .directory = options.directory(),
+            .state_directory = try stateDirectory(arena, environment),
+            .replace = options.replace,
+            .yes = options.yes,
+        });
+    }
+
     if (std.mem.startsWith(u8, code, tickets.prefix)) {
         if (options.pipes()) {
             return error.CannotPipe;
@@ -487,6 +505,11 @@ fn describe(err: anyerror) []const u8 {
         error.NoInboxDirectory => "set HOME, or say where with -o",
         error.NotPairing => "the other side is not running saltus pair",
         error.IrohUnavailable => "this needs iroh, which is unavailable",
+        error.NobodyPublishing => "nobody is publishing that code right now",
+        error.NoDhtNodes => "could not reach the DHT",
+        error.DhtRefused => "no DHT node would keep the record",
+        error.RecordTooLarge => "this device has too many addresses for a DHT record",
+        error.InvalidRecord => "the record found is not for this code",
         error.InvalidTicket => "that ticket is damaged or incomplete",
         error.NoConfigDirectory => "set HOME or XDG_CONFIG_HOME so contacts can be kept",
         error.DeviceNotFound => "no nearby device has that name; try saltus nearby",
@@ -511,6 +534,10 @@ test {
     _ = @import("localsend/sweep.zig");
     _ = contacts;
     _ = tickets;
+    _ = dht;
+    _ = @import("dht/bencode.zig");
+    _ = @import("dht/client.zig");
+    _ = @import("dht/secret.zig");
     _ = books;
     _ = race;
     _ = receiving;
