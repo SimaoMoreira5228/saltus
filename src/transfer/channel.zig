@@ -23,7 +23,7 @@ pub const Channel = struct {
         io: Io,
         session: *Session,
         offered: sessions.Offer,
-        relay: ?transit.Endpoint,
+        relays: transit.Relays,
         prepared: *?*iroh.Endpoint,
     ) !*Channel {
         // NOTE: taken from `prepared`, so whoever opened it only closes it if nobody took it.
@@ -38,7 +38,7 @@ pub const Channel = struct {
             session.arena,
             .sender,
             session.transitKey(),
-            relay,
+            relays.transit,
             endpoint,
         );
         defer route.close(io);
@@ -69,10 +69,10 @@ pub const Channel = struct {
         io: Io,
         session: *Session,
         peer: transit.Info,
-        relay: ?transit.Endpoint,
+        relays: transit.Relays,
     ) !*Channel {
         const endpoint = if (session.peer_takes_iroh)
-            transit.openIroh(session.arena, relay)
+            transit.openIroh(session.arena, relays.iroh)
         else
             null;
 
@@ -81,7 +81,7 @@ pub const Channel = struct {
             session.arena,
             .receiver,
             session.transitKey(),
-            relay,
+            relays.transit,
             endpoint,
         );
         defer route.close(io);

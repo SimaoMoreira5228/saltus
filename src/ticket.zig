@@ -44,11 +44,11 @@ pub const Ticket = struct {
 pub fn send(
     console: Console,
     arena: std.mem.Allocator,
-    use_relays: bool,
+    relays: iroh.Relays,
     source: sending.Source,
 ) !void {
     const io = console.io;
-    const endpoint: *iroh.Endpoint = try .open(arena, use_relays, null);
+    const endpoint: *iroh.Endpoint = try .open(arena, relays, null);
 
     var token: Token = undefined;
     io.random(&token);
@@ -70,12 +70,12 @@ pub fn send(
 pub fn receive(
     console: Console,
     arena: std.mem.Allocator,
-    use_relays: bool,
+    relays: iroh.Relays,
     text: []const u8,
     options: contacts.Accepting,
 ) !void {
     const ticket = try decode(arena, text);
-    const endpoint: *iroh.Endpoint = try .open(arena, use_relays, null);
+    const endpoint: *iroh.Endpoint = try .open(arena, relays, null);
     const offered = try direct.redeem(console.io, arena, endpoint, ticket);
     try contacts.receive(console, arena, offered, options);
 }

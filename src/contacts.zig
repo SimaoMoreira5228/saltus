@@ -76,11 +76,11 @@ pub fn openEndpoint(
     io: Io,
     arena: std.mem.Allocator,
     config: []const u8,
-    use_relays: bool,
+    relays: iroh.Relays,
     listens: bool,
 ) !*iroh.Endpoint {
     const identity: identities.Identity = try .load(io, arena, config);
-    return .open(arena, use_relays, .{
+    return .open(arena, relays, .{
         .secret_key = &identity.seed,
         .listens = listens,
     });
@@ -106,11 +106,11 @@ pub fn send(
     arena: std.mem.Allocator,
     config: []const u8,
     contact: books.Contact,
-    use_relays: bool,
+    relays: iroh.Relays,
     source: sending.Source,
 ) !void {
     var meter: Meter = try .init(console.io);
-    const endpoint = try openEndpoint(console.io, arena, config, use_relays, false);
+    const endpoint = try openEndpoint(console.io, arena, config, relays, false);
     try direct.send(console.io, arena, endpoint, contact, source, &meter);
     std.log.info("sent", .{});
 }
@@ -166,8 +166,8 @@ pub fn receive(
     });
 }
 
-fn announce(arena: std.mem.Allocator, endpoint: *iroh.Endpoint, use_relays: bool) !void {
-    if (!use_relays) {
+fn announce(arena: std.mem.Allocator, endpoint: *iroh.Endpoint, relays: iroh.Relays) !void {
+    if (relays == .none) {
         std.log.info("ready for contacts on this network", .{});
     } else if (try endpoint.reachesRelay(arena)) {
         std.log.info("ready; contacts elsewhere can find this inbox in a few seconds", .{});
@@ -181,7 +181,7 @@ pub fn inbox(
     console: Console,
     gpa: std.mem.Allocator,
     config: []const u8,
-    use_relays: bool,
+    relays: iroh.Relays,
     options: Accepting,
 ) !void {
     const io = console.io;
@@ -197,10 +197,10 @@ pub fn inbox(
         _ = memory.reset(.retain_capacity);
         const arena = memory.allocator();
 
-        const endpoint = try openEndpoint(io, arena, config, use_relays, true);
+        const endpoint = try openEndpoint(io, arena, config, relays, true);
         if (!announced) {
             announced = true;
-            try announce(arena, endpoint, use_relays);
+            try announce(arena, endpoint, relays);
         }
         const offered = direct.await(io, arena, endpoint, config) catch |err| {
             endpoint.close();

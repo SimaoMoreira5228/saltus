@@ -24,7 +24,7 @@ const lookup_pause: Io.Duration = .fromSeconds(2);
 pub fn send(
     console: Console,
     arena: std.mem.Allocator,
-    use_relays: bool,
+    relays: iroh.Relays,
     source: sending.Source,
 ) !void {
     const io = console.io;
@@ -32,7 +32,7 @@ pub fn send(
     try console.say("code: {s}", .{code});
 
     const derived: Secret = try .derive(io, code);
-    const endpoint: *iroh.Endpoint = try .open(arena, use_relays, null);
+    const endpoint: *iroh.Endpoint = try .open(arena, relays, null);
 
     var client: Client = try .open(io);
     defer client.close();
@@ -98,7 +98,7 @@ fn keepPublished(io: Io, client: *Client, derived: Secret, record: []const u8) !
 pub fn receive(
     console: Console,
     arena: std.mem.Allocator,
-    use_relays: bool,
+    relays: iroh.Relays,
     code: []const u8,
     options: contacts.Accepting,
 ) !void {
@@ -118,7 +118,7 @@ pub fn receive(
 
         const item = try client.get(arena, derived.key_pair.public_key) orelse continue;
         const ticket = try derived.open(arena, item.value);
-        return tickets.receive(console, arena, use_relays, ticket, options);
+        return tickets.receive(console, arena, relays, ticket, options);
     }
 
     return error.NobodyPublishing;

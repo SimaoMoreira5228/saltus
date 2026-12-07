@@ -34,6 +34,7 @@ pub const usage =
     \\  --replace               overwrite files that differ from the received ones
     \\  --mailbox <ws url>      mailbox server
     \\  --transit <host:port>   transit relay
+    \\  --iroh-relay <url>      iroh relay of your own, instead of the public ones
     \\  --no-relay              direct connections only
     \\
 ;
@@ -57,6 +58,8 @@ pub const Options = struct {
     verify: bool = false,
     mailbox: []const u8 = sessions.public_mailbox,
     relay: ?[]const u8 = transit.public_relay,
+    iroh_relay: ?[]const u8 = null,
+    no_relay: bool = false,
 
     pub fn pipes(options: Options) bool {
         return std.mem.eql(u8, options.directory(), "-");
@@ -87,6 +90,7 @@ pub const Options = struct {
                 options.replace = true;
             } else if (is(arg, "--no-relay")) {
                 options.relay = null;
+                options.no_relay = true;
             } else if (is(arg, "-o") or is(arg, "--output")) {
                 options.output = try value(args, &i);
             } else if (is(arg, "--to")) {
@@ -107,6 +111,8 @@ pub const Options = struct {
                 options.text = try value(args, &i);
             } else if (is(arg, "--mailbox")) {
                 options.mailbox = try value(args, &i);
+            } else if (is(arg, "--iroh-relay")) {
+                options.iroh_relay = try value(args, &i);
             } else if (is(arg, "--transit")) {
                 options.relay = try value(args, &i);
             } else if (std.mem.startsWith(u8, arg, "-") and arg.len > 1) {
@@ -164,6 +170,10 @@ pub const Options = struct {
             return error.Usage;
         }
         if (options.nearby and (options.command != .receive or has_path)) {
+            return error.Usage;
+        }
+
+        if (options.no_relay and options.iroh_relay != null) {
             return error.Usage;
         }
 

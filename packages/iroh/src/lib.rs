@@ -4,8 +4,11 @@ use std::slice;
 use std::time::Duration;
 
 use iroh::address_lookup::{DnsAddressLookup, PkarrPublisher};
-use iroh::endpoint::{Connection, Incoming, RecvStream, SendStream, presets};
-use iroh::{Endpoint, EndpointAddr, RelayMode, SecretKey};
+use iroh::endpoint::{
+    AckFrequencyConfig, Connection, Incoming, QuicTransportConfig, RecvStream, SendStream, VarInt,
+    presets,
+};
+use iroh::{Endpoint, EndpointAddr, RelayMode, RelayUrl, SecretKey};
 use iroh_mdns_address_lookup::MdnsAddressLookup;
 use tokio::runtime::Runtime;
 use tokio::sync::Mutex;
@@ -20,7 +23,22 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 const GREETING_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_GREETINGS: usize = 32;
 
+// PERF: iroh's window fits 100 Mbit/s at 100 ms, and a transfer here is a single stream.
+const STREAM_RECEIVE_WINDOW: u32 = 8 * 1024 * 1024;
+// PERF: acknowledging every second packet costs much CPU where UDP has no offload.
+const PACKETS_PER_ACK: u32 = 10;
+
 type Greeted = (Connection, SendStream, RecvStream);
+
+fn transport() -> QuicTransportConfig {
+    let mut acknowledgements = AckFrequencyConfig::default();
+    acknowledgements.ack_eliciting_threshold(VarInt::from_u32(PACKETS_PER_ACK - 1));
+
+    QuicTransportConfig::builder()
+        .stream_receive_window(VarInt::from_u32(STREAM_RECEIVE_WINDOW))
+        .ack_frequency_config(Some(acknowledgements))
+        .build()
+}
 
 // NOTE: a peer is handed over once it has opened its stream and begun it with `expected`.
 async fn greet(incoming: Incoming, expected: Vec<u8>) -> Option<Greeted> {
@@ -56,21 +74,18 @@ struct Iroh {
 
 impl Iroh {
     // SECURITY: only a long-term key is announced or looked up; throwaway keys stay unlisted.
-    fn open(use_relays: bool, long_term: Option<SecretKey>, listens: bool) -> Option<Self> {
+    fn open(relay_mode: RelayMode, long_term: Option<SecretKey>, listens: bool) -> Option<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .build()
             .ok()?;
 
-        let relay_mode = if use_relays {
-            RelayMode::Default
-        } else {
-            RelayMode::Disabled
-        };
+        let use_relays = !matches!(relay_mode, RelayMode::Disabled);
         let mut builder = Endpoint::builder(presets::Minimal)
             .relay_mode(relay_mode)
-            .alpns(vec![ALPN.to_vec()]);
+            .alpns(vec![ALPN.to_vec()])
+            .transport_config(transport());
 
         // NOTE: one that only dials must not announce itself, or it would draw the senders meant
         // for whoever is listening with the same key.
@@ -183,14 +198,31 @@ impl Iroh {
 // SECURITY: the contract is `saltus_iroh.h`: handles come from `open`, buffers hold what their
 // lengths say, only `cancel` may run beside another call, and nothing follows `close`.
 #[unsafe(no_mangle)]
-extern "C" fn saltus_iroh_open(
+unsafe extern "C" fn saltus_iroh_open(
     use_relays: bool,
+    relay_url: *const u8,
+    relay_url_length: usize,
     secret_key: *const [u8; 32],
     listens: bool,
 ) -> *mut Iroh {
     let long_term = unsafe { secret_key.as_ref() }.map(SecretKey::from_bytes);
 
-    match Iroh::open(use_relays, long_term, listens) {
+    let relay_mode = if !use_relays {
+        RelayMode::Disabled
+    } else if relay_url.is_null() {
+        RelayMode::Default
+    } else {
+        let bytes = unsafe { slice::from_raw_parts(relay_url, relay_url_length) };
+        let Some(url) = std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|text| text.parse::<RelayUrl>().ok())
+        else {
+            return ptr::null_mut();
+        };
+        RelayMode::custom([url])
+    };
+
+    match Iroh::open(relay_mode, long_term, listens) {
         Some(iroh) => Box::into_raw(Box::new(iroh)),
         None => ptr::null_mut(),
     }

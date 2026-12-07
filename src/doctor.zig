@@ -17,12 +17,13 @@ const patience: Io.Duration = .fromSeconds(10);
 pub const Servers = struct {
     mailbox: []const u8,
     relay: ?[]const u8,
+    iroh_relay: ?[]const u8,
     config: []const u8,
 };
 
 pub fn run(console: Console, arena: std.mem.Allocator, servers: Servers) !void {
     const io = console.io;
-    const relay = if (servers.relay) |text| try transit.Endpoint.parse(text) else null;
+    const relays: transit.Relays = try .parse(servers.relay, servers.iroh_relay);
 
     try listAddresses(console, arena);
     try checkNearby(console);
@@ -33,7 +34,7 @@ pub fn run(console: Console, arena: std.mem.Allocator, servers: Servers) !void {
         try console.say("mailbox        cannot reach {s}: {t}", .{ servers.mailbox, err });
     }
 
-    if (relay) |endpoint| {
+    if (relays.transit) |endpoint| {
         if (within(io, reachRelay, .{ io, endpoint })) {
             try console.say("transit relay  reached {s}", .{servers.relay.?});
         } else |err| {
@@ -43,7 +44,7 @@ pub fn run(console: Console, arena: std.mem.Allocator, servers: Servers) !void {
         try console.say("transit relay  off", .{});
     }
 
-    try checkIroh(console, arena, transit.usesPublicRelays(relay));
+    try checkIroh(console, arena, relays.iroh);
 
     const book: books.Book = try .load(io, arena, servers.config);
     try console.say("contacts       {d}, kept in {s}", .{ book.contacts.items.len, servers.config });
@@ -80,19 +81,19 @@ fn checkNearby(console: Console) !void {
     }
 }
 
-fn checkIroh(console: Console, arena: std.mem.Allocator, use_relays: bool) !void {
+fn checkIroh(console: Console, arena: std.mem.Allocator, relays: iroh.Relays) !void {
     if (!iroh.enabled) {
         try console.say("iroh           not in this build", .{});
         return;
     }
 
-    const endpoint = iroh.Endpoint.open(arena, use_relays, null) catch |err| {
+    const endpoint = iroh.Endpoint.open(arena, relays, null) catch |err| {
         try console.say("iroh           cannot start: {t}", .{err});
         return;
     };
     defer endpoint.close();
 
-    if (!use_relays) {
+    if (relays == .none) {
         try console.say("iroh           ready, relays off", .{});
         return;
     }

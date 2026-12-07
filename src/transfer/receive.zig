@@ -67,10 +67,10 @@ pub const Incoming = struct {
         incoming: *const Incoming,
         io: Io,
         session: *Session,
-        relay: ?transit.Endpoint,
+        relays: transit.Relays,
         meter: *Meter,
     ) !void {
-        const channel: *Channel = try .accept(io, session, incoming.peer.?, relay);
+        const channel: *Channel = try .accept(io, session, incoming.peer.?, relays);
         defer channel.close();
 
         var body: Body = .{ .channel = channel, .hasher = .init(.{}) };
@@ -93,7 +93,7 @@ pub const Incoming = struct {
         session: *Session,
         directory: []const u8,
         replace: bool,
-        relay: ?transit.Endpoint,
+        relays: transit.Relays,
         meter: *Meter,
     ) !void {
         const arena = session.arena;
@@ -109,7 +109,7 @@ pub const Incoming = struct {
         var destination: disk.Destination = try .open(root, replace);
         defer destination.close();
 
-        const channel: *Channel = try .accept(io, session, incoming.peer.?, relay);
+        const channel: *Channel = try .accept(io, session, incoming.peer.?, relays);
         defer channel.close();
         var body: Body = .{ .channel = channel, .hasher = .init(.{}) };
 

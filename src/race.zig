@@ -102,7 +102,7 @@ const Waiting = union(enum) {
 // NOTE: where contacts can reach this install; without any, nothing listens for them.
 pub const Reachable = struct {
     config: []const u8,
-    use_relays: bool,
+    relays: iroh.Relays,
     paired: bool,
 };
 
@@ -229,7 +229,7 @@ fn claimContacts(io: Io, arena: std.mem.Allocator, own: Reachable) ?Io.File {
 }
 
 fn listenForContacts(io: Io, arena: std.mem.Allocator, own: Reachable) ?*iroh.Endpoint {
-    return contacts.openEndpoint(io, arena, own.config, own.use_relays, true) catch |err| {
+    return contacts.openEndpoint(io, arena, own.config, own.relays, true) catch |err| {
         std.log.warn("contacts cannot reach this device: {t}", .{err});
         return null;
     };

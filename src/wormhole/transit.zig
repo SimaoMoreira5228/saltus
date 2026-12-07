@@ -409,22 +409,39 @@ pub const Transit = struct {
     }
 };
 
-// SECURITY: `--no-relay` or a relay of one's own means no third-party relay for iroh either.
-pub fn openIroh(arena: std.mem.Allocator, relay: ?Endpoint) ?*iroh.Endpoint {
+pub const Relays = struct {
+    transit: ?Endpoint,
+    iroh: iroh.Relays,
+
+    // SECURITY: `--no-relay` or a transit relay of one's own keeps iroh off third-party relays too.
+    pub fn parse(transit_text: ?[]const u8, own_iroh: ?[]const u8) !Relays {
+        const used = if (transit_text) |text| try Endpoint.parse(text) else null;
+        if (own_iroh) |url| {
+            const uri = std.Uri.parse(url) catch return error.InvalidRelayUrl;
+            const web = std.mem.eql(u8, uri.scheme, "https") or std.mem.eql(u8, uri.scheme, "http");
+            if (!web or uri.host == null) {
+                return error.InvalidRelayUrl;
+            }
+            return .{ .transit = used, .iroh = .{ .own = url } };
+        }
+
+        const public = Endpoint.parse(public_relay) catch unreachable;
+        const endpoint = used orelse return .{ .transit = null, .iroh = .none };
+        const is_public = endpoint.port == public.port and
+            std.mem.eql(u8, endpoint.host, public.host);
+        return .{ .transit = used, .iroh = if (is_public) .public else .none };
+    }
+};
+
+pub fn openIroh(arena: std.mem.Allocator, relays: iroh.Relays) ?*iroh.Endpoint {
     if (!iroh.enabled) {
         return null;
     }
 
-    return iroh.Endpoint.open(arena, usesPublicRelays(relay), null) catch |err| {
+    return iroh.Endpoint.open(arena, relays, null) catch |err| {
         std.log.warn("iroh is unavailable: {t}", .{err});
         return null;
     };
-}
-
-pub fn usesPublicRelays(relay: ?Endpoint) bool {
-    const public = Endpoint.parse(public_relay) catch unreachable;
-    const own = relay orelse return false;
-    return own.port == public.port and std.mem.eql(u8, own.host, public.host);
 }
 
 fn sendGo(io: Io, link: Link) !void {
@@ -529,6 +546,18 @@ test "handshake lines fill their buffers" {
     try std.testing.expect(std.mem.endsWith(u8, &handshake.receiver, " ready\n\n"));
 }
 
+test "the relays follow what was asked for" {
+    const usual: Relays = try .parse(public_relay, null);
+    try std.testing.expectEqual(.public, std.meta.activeTag(usual.iroh));
+
+    const private: Relays = try .parse("relay.example:4001", null);
+    try std.testing.expectEqual(.none, std.meta.activeTag(private.iroh));
+
+    const own: Relays = try .parse(public_relay, "https://relay.example");
+    try std.testing.expectEqualStrings("https://relay.example", own.iroh.own);
+    try std.testing.expectError(error.InvalidRelayUrl, Relays.parse(null, "relay.example"));
+}
+
 test "peers meet directly over IPv6" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -563,9 +592,9 @@ test "peers meet over iroh when nothing else is offered" {
     defer arena.deinit();
     const io = std.testing.io;
 
-    var sender: Transit = try .open(io, arena.allocator(), .sender, @splat(6), null, openIroh(arena.allocator(), null));
+    var sender: Transit = try .open(io, arena.allocator(), .sender, @splat(6), null, openIroh(arena.allocator(), .none));
     defer sender.close(io);
-    var receiver: Transit = try .open(io, arena.allocator(), .receiver, @splat(6), null, openIroh(arena.allocator(), null));
+    var receiver: Transit = try .open(io, arena.allocator(), .receiver, @splat(6), null, openIroh(arena.allocator(), .none));
     defer receiver.close(io);
     const to_sender: Info = .{ .@"saltus-iroh" = sender.info.@"saltus-iroh".? };
 

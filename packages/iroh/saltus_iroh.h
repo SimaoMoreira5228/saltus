@@ -9,7 +9,9 @@ typedef struct saltus_iroh saltus_iroh;
 
 // NOTE: `secret_key` and `out` are 32 bytes; translate-c loses `const` on array pointers.
 
-saltus_iroh *saltus_iroh_open(bool use_relays, const uint8_t *secret_key, bool listens);
+// NOTE: with relays on, a null `relay_url` means the public ones.
+saltus_iroh *saltus_iroh_open(bool use_relays, const uint8_t *relay_url, size_t relay_url_length,
+                              const uint8_t *secret_key, bool listens);
 
 intptr_t saltus_iroh_address(saltus_iroh *iroh, uint8_t *out, size_t capacity);
 

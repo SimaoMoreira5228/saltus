@@ -73,7 +73,7 @@ pub const Source = union(enum) {
 };
 
 pub const Options = struct {
-    relay: ?transit.Endpoint,
+    relays: transit.Relays,
     iroh: *?*iroh.Endpoint,
     temporary_directory: []const u8,
 };
@@ -107,7 +107,7 @@ pub fn run(
         }
 
         const offer: sessions.Offer = .{ .bale = try chunks.list(inputs, names) };
-        const channel: *Channel = try .offer(io, session, offer, options.relay, options.iroh);
+        const channel: *Channel = try .offer(io, session, offer, options.relays, options.iroh);
         defer channel.close();
         return chunks.send(session.arena, channel, inputs, .fixed, meter);
     }
@@ -116,7 +116,7 @@ pub fn run(
         const offer: sessions.Offer = .{
             .file = .{ .filename = first.name, .filesize = first.size },
         };
-        const channel: *Channel = try .offer(io, session, offer, options.relay, options.iroh);
+        const channel: *Channel = try .offer(io, session, offer, options.relays, options.iroh);
         defer channel.close();
         return stream(io, channel, first.path, first.size, meter);
     }
@@ -146,7 +146,7 @@ pub fn run(
             .numfiles = zip.files,
         },
     };
-    const channel: *Channel = try .offer(io, session, offer, options.relay, options.iroh);
+    const channel: *Channel = try .offer(io, session, offer, options.relays, options.iroh);
     defer channel.close();
     try stream(io, channel, zip.zip_path, zip.zip_size, meter);
 }
@@ -198,7 +198,7 @@ fn sendStdin(io: Io, session: *Session, options: Options, meter: *Meter) !void {
     }
 
     const offer: sessions.Offer = .{ .stream = .{ .name = stream_name } };
-    const channel: *Channel = try .offer(io, session, offer, options.relay, options.iroh);
+    const channel: *Channel = try .offer(io, session, offer, options.relays, options.iroh);
     defer channel.close();
 
     meter.begin("sending", Meter.unknown, channel.route);

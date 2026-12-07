@@ -91,17 +91,16 @@ pub fn main(init: std.process.Init) !u8 {
 }
 
 fn sendRendezvous(console: Console, arena: std.mem.Allocator, options: Options) !void {
-    const relay = if (options.relay) |text| try transit.Endpoint.parse(text) else null;
+    const relays: transit.Relays = try .parse(options.relay, options.iroh_relay);
     const source: sending.Source = if (options.text) |text|
         .{ .text = text }
     else
         try .fromPaths(console.io, arena, options.operands);
-    const use_relays = transit.usesPublicRelays(relay);
     if (options.dht) {
-        return dht.send(console, arena, use_relays, source);
+        return dht.send(console, arena, relays.iroh, source);
     }
 
-    try tickets.send(console, arena, use_relays, source);
+    try tickets.send(console, arena, relays.iroh, source);
 }
 
 // NOTE: a contact's name wins over a nearby device that calls itself the same.
@@ -118,13 +117,12 @@ fn sendTo(
         if (options.pin != null) {
             return error.PinNotUsed;
         }
-        const relay = if (options.relay) |text| try transit.Endpoint.parse(text) else null;
+        const relays: transit.Relays = try .parse(options.relay, options.iroh_relay);
         const source: sending.Source = if (options.text) |text|
             .{ .text = text }
         else
             try .fromPaths(console.io, arena, options.operands);
-        const use_relays = transit.usesPublicRelays(relay);
-        return contacts.send(console, arena, config, book.contacts.items[found], use_relays, source);
+        return contacts.send(console, arena, config, book.contacts.items[found], relays.iroh, source);
     }
 
     try nearby.send(console, arena, .{
@@ -150,7 +148,7 @@ fn keepInbox(
     options: Options,
     environment: *const std.process.Environ.Map,
 ) !void {
-    const relay = if (options.relay) |text| try transit.Endpoint.parse(text) else null;
+    const relays: transit.Relays = try .parse(options.relay, options.iroh_relay);
     const target = options.output orelse downloads: {
         const home = environment.get("HOME") orelse
             environment.get("USERPROFILE") orelse
@@ -159,7 +157,7 @@ fn keepInbox(
     };
 
     const config = try contacts.directory(arena, environment);
-    try contacts.inbox(console, gpa, config, transit.usesPublicRelays(relay), .{
+    try contacts.inbox(console, gpa, config, relays.iroh, .{
         .directory = target,
         .state_directory = try stateDirectory(arena, environment),
         .replace = options.replace,
@@ -177,6 +175,7 @@ fn diagnose(
     try doctor.run(console, arena, .{
         .mailbox = options.mailbox,
         .relay = options.relay,
+        .iroh_relay = options.iroh_relay,
         .config = try contacts.directory(arena, environment),
     });
 }
@@ -232,7 +231,7 @@ fn send(
     environment: *const std.process.Environ.Map,
 ) !void {
     const io = console.io;
-    const relay = if (options.relay) |text| try transit.Endpoint.parse(text) else null;
+    const relays: transit.Relays = try .parse(options.relay, options.iroh_relay);
     const streams = options.operands.len == 1 and std.mem.eql(u8, options.operands[0], "-");
     const source: sending.Source = if (options.text) |text|
         .{ .text = text }
@@ -242,7 +241,7 @@ fn send(
         try .fromPaths(io, arena, options.operands);
 
     // NOTE: opened this early so that its relay is usually ready by the time anyone answers.
-    var iroh_endpoint = if (options.text == null) transit.openIroh(arena, relay) else null;
+    var iroh_endpoint = if (options.text == null) transit.openIroh(arena, relays.iroh) else null;
     defer if (iroh_endpoint) |endpoint| {
         endpoint.close();
     };
@@ -283,7 +282,7 @@ fn send(
     }
 
     const sending_options: sending.Options = .{
-        .relay = relay,
+        .relays = relays,
         .iroh = &iroh_endpoint,
         .temporary_directory = temporaryDirectory(environment),
     };
@@ -303,7 +302,7 @@ fn receive(
     if (options.pipes() and try Io.File.stdout().isTty(io)) {
         return error.OutputIsTerminal;
     }
-    const relay = if (options.relay) |text| try transit.Endpoint.parse(text) else null;
+    const relays: transit.Relays = try .parse(options.relay, options.iroh_relay);
     var code_buffer: [2048]u8 = undefined;
     const listens = options.operands.len == 0 and !options.code_only and !options.verify and
         try console.interactive();
@@ -321,7 +320,7 @@ fn receive(
         };
         const reachable: race.Reachable = .{
             .config = config,
-            .use_relays = transit.usesPublicRelays(relay),
+            .relays = relays.iroh,
             .paired = (try books.Book.load(io, arena, config)).contacts.items.len != 0,
         };
         switch (try race.receive(console, arena, nearby_options, reachable, &code_buffer)) {
@@ -340,7 +339,7 @@ fn receive(
         if (options.pipes()) {
             return error.CannotPipe;
         }
-        return dht.receive(console, arena, transit.usesPublicRelays(relay), code, .{
+        return dht.receive(console, arena, relays.iroh, code, .{
             .directory = options.directory(),
             .state_directory = try stateDirectory(arena, environment),
             .replace = options.replace,
@@ -352,8 +351,7 @@ fn receive(
         if (options.pipes()) {
             return error.CannotPipe;
         }
-        const use_relays = transit.usesPublicRelays(relay);
-        return tickets.receive(console, arena, use_relays, code, .{
+        return tickets.receive(console, arena, relays.iroh, code, .{
             .directory = options.directory(),
             .state_directory = try stateDirectory(arena, environment),
             .replace = options.replace,
@@ -422,9 +420,9 @@ fn receive(
     var meter: Meter = try .init(io);
     if (incoming.kind != .chunks) {
         if (options.pipes()) {
-            try incoming.pipe(io, &session, relay, &meter);
+            try incoming.pipe(io, &session, relays, &meter);
         } else {
-            try incoming.accept(io, &session, options.directory(), options.replace, relay, &meter);
+            try incoming.accept(io, &session, options.directory(), options.replace, relays, &meter);
         }
         session.mood = .happy;
         std.log.info("received", .{});
@@ -436,7 +434,7 @@ fn receive(
         .state_directory = try stateDirectory(arena, environment),
         .replace = options.replace,
     };
-    const channel: *Channel = try .accept(io, &session, incoming.peer.?, relay);
+    const channel: *Channel = try .accept(io, &session, incoming.peer.?, relays);
     defer channel.close();
 
     const offered = incoming.offer.bale.?;
@@ -510,6 +508,7 @@ fn describe(err: anyerror) []const u8 {
         error.DhtRefused => "no DHT node would keep the record",
         error.RecordTooLarge => "this device has too many addresses for a DHT record",
         error.InvalidRecord => "the record found is not for this code",
+        error.InvalidRelayUrl => "an iroh relay is an http or https URL",
         error.InvalidTicket => "that ticket is damaged or incomplete",
         error.NoConfigDirectory => "set HOME or XDG_CONFIG_HOME so contacts can be kept",
         error.DeviceNotFound => "no nearby device has that name; try saltus nearby",

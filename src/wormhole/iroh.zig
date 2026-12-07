@@ -8,6 +8,12 @@ const Io = std.Io;
 pub const enabled = options.iroh;
 pub const max_address = 4096;
 
+pub const Relays = union(enum) {
+    none,
+    public,
+    own: []const u8,
+};
+
 pub const LongTerm = struct {
     secret_key: *const [32]u8,
     listens: bool,
@@ -23,7 +29,7 @@ pub const Endpoint = struct {
     // NOTE: with a long-term key, others are looked up by theirs, and a listener can be found.
     pub fn open(
         arena: std.mem.Allocator,
-        use_relays: bool,
+        relays: Relays,
         long_term: ?LongTerm,
     ) !*Endpoint {
         if (!enabled) {
@@ -33,8 +39,17 @@ pub const Endpoint = struct {
         const endpoint = try arena.create(Endpoint);
         const secret = if (long_term) |own| own.secret_key else null;
         const listens = if (long_term) |own| own.listens else false;
-        endpoint.handle = c.saltus_iroh_open(use_relays, @ptrCast(secret), listens) orelse
-            return error.IrohUnavailable;
+        const own_relay: ?[]const u8 = switch (relays) {
+            .own => |url| url,
+            .none, .public => null,
+        };
+        endpoint.handle = c.saltus_iroh_open(
+            relays != .none,
+            if (own_relay) |url| url.ptr else null,
+            if (own_relay) |url| url.len else 0,
+            @ptrCast(secret),
+            listens,
+        ) orelse return error.IrohUnavailable;
         endpoint.reader = .{
             .vtable = &.{ .stream = read },
             .buffer = &endpoint.read_buffer,
@@ -203,20 +218,20 @@ test "peers that are silent or wrong do not hold up the right one" {
     const allocator = arena.allocator();
     const io = std.testing.io;
 
-    const host: *Endpoint = try .open(allocator, false, null);
+    const host: *Endpoint = try .open(allocator, .none, null);
     defer host.close();
     const address = try host.address(try allocator.alloc(u8, max_address));
     var accepting = try io.concurrent(Endpoint.accept, .{ host, "token" });
 
-    const silent: *Endpoint = try .open(allocator, false, null);
+    const silent: *Endpoint = try .open(allocator, .none, null);
     defer silent.close();
     try silent.connect(address);
-    const wrong: *Endpoint = try .open(allocator, false, null);
+    const wrong: *Endpoint = try .open(allocator, .none, null);
     defer wrong.close();
     try Greeting.send(.{ .endpoint = wrong, .address = address, .bytes = "guess" });
 
     const started: Io.Timestamp = .now(io, .awake);
-    const right: *Endpoint = try .open(allocator, false, null);
+    const right: *Endpoint = try .open(allocator, .none, null);
     defer right.close();
     try Greeting.send(.{ .endpoint = right, .address = address, .bytes = "tokenhello" });
     try accepting.await(io);
